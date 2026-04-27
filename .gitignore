@@ -1,0 +1,43 @@
+# Environment and credential files
+.env
+.env.*
+*.env
+backend/.env
+frontend/.env
+credentials.json
+*.pem
+*.key
+.credentials
+
+# Node / yarn
+node_modules/
+**/node_modules/
+yarn-error.log
+npm-debug.log
+
+# Python
+.venv/
+venv/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Build outputs
+build/
+dist/
+.next/
+.cache/
+
+# Logs
+*.log
+/var/log/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Test artifacts
+test_reports/
+backend_test_results.json

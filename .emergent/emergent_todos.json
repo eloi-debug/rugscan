@@ -1,0 +1,34 @@
+[
+  {
+    "content": "Phase 1: POC complete (test_core.py green on USDC/BONK/POPCAT)",
+    "status": "completed"
+  },
+  {
+    "content": "Phase 2: design_agent for UI guidelines",
+    "status": "completed"
+  },
+  {
+    "content": "Phase 2: Scaffold supervisor + FARM template (CRA + Tailwind + shadcn)",
+    "status": "completed"
+  },
+  {
+    "content": "Phase 2: Build FastAPI backend (services, /api/scan, /api/health, caching)",
+    "status": "completed"
+  },
+  {
+    "content": "Phase 2: Build React frontend (scanner, score, checks, holders, liquidity, deployer, recent scans)",
+    "status": "completed"
+  },
+  {
+    "content": "Phase 2: Install deps and start supervisor",
+    "status": "completed"
+  },
+  {
+    "content": "Phase 2: All user stories covered in development",
+    "status": "completed"
+  },
+  {
+    "content": "Phase 2: End-to-end testing via testing_agent_v3 — 100% frontend, 83% backend (cache test minor)",
+    "status": "completed"
+  }
+]
