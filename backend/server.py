@@ -12,6 +12,7 @@ import re
 import time
 from typing import Any, Dict, Optional
 
+import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -107,7 +108,6 @@ def scan(req: ScanRequest) -> Dict[str, Any]:
 def scan_get(mint: str) -> Dict[str, Any]:
     """Convenience GET wrapper for share-link auto-scan."""
     return scan(ScanRequest(mint_address=mint))
-
 
 
 if __name__ == "__main__":
