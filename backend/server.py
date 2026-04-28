@@ -107,3 +107,8 @@ def scan(req: ScanRequest) -> Dict[str, Any]:
 def scan_get(mint: str) -> Dict[str, Any]:
     """Convenience GET wrapper for share-link auto-scan."""
     return scan(ScanRequest(mint_address=mint))
+
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8000)
