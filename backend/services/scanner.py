@@ -21,9 +21,11 @@ log = logging.getLogger("rugscan.scanner")
 # Config
 # ---------------------------------------------------------------------------
 _DEFAULT_HELIUS = os.environ.get("HELIUS_API_KEY")
-_HELIUS_URL = (f"https://mainnet.helius-rpc.com/?api-key={_DEFAULT_HELIUS}"
-               if _DEFAULT_HELIUS else "")
-
+_HELIUS_URL = (
+    f"https://mainnet.helius-rpc.com/?api-key={_DEFAULT_HELIUS}"
+    if _DEFAULT_HELIUS
+    else ""
+)
 _DEFAULT_ENDPOINTS = [
     os.environ.get("SOLANA_RPC_URL") or "",
     _HELIUS_URL,
@@ -31,14 +33,9 @@ _DEFAULT_ENDPOINTS = [
     "https://solana-rpc.publicnode.com",
 ]
 RPC_ENDPOINTS: List[str] = [u for u in _DEFAULT_ENDPOINTS if u]
-
-DEXSCREENER_BASE = os.environ.get("DEXSCREENER_BASE",
-                                  "https://api.dexscreener.com")
-JUPITER_V2_SEARCH = os.environ.get("JUPITER_V2_SEARCH",
-                                   "https://lite-api.jup.ag/tokens/v2/search")
-
+DEXSCREENER_BASE = os.environ.get("DEXSCREENER_BASE", "https://api.dexscreener.com")
+JUPITER_V2_SEARCH = os.environ.get("JUPITER_V2_SEARCH", "https://lite-api.jup.ag/tokens/v2/search")
 TOKEN_METADATA_PROGRAM_ID = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s"
-
 KNOWN_BURN_ADDRESSES = {
     "1nc1nerator11111111111111111111111111111111",
     "11111111111111111111111111111111",
@@ -46,20 +43,23 @@ KNOWN_BURN_ADDRESSES = {
     "burnBurnBurnBurnBurnBurnBurnBurnBurnBurn1",
 }
 LP_PROGRAM_OWNERS = {
-    "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",   # Raydium AMM v4
-    "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",   # Raydium CLMM
-    "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",     # Orca Whirlpools
-    "Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB",   # Meteora
+    "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",  # Raydium AMM v4
+    "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",  # Raydium CLMM
+    "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",  # Orca Whirlpools
+    "Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB",  # Meteora
 }
-
+KNOWN_LOCKER_ADDRESSES = {
+    "strmRqUCoQUgGUan5YhzUZa6KqdzwX5L6FpUxfmKg5m": "Streamflow",
+    "LockrWmn6K5twhz3y9wM9yaB4veZy4A8YBejDM6GVdN": "RaydiumCPMM",
+}
+RAYDIUM_V4_PROGRAM = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
+_RAYDIUM_V4_LP_MINT_OFFSET = 496
 HTTP_TIMEOUT = 30.0
 MAX_RPC_ATTEMPTS = 4
-
 
 # ---------------------------------------------------------------------------
 # RPC core
 # ---------------------------------------------------------------------------
-
 def _is_rate_limit(err: Any) -> bool:
     if not isinstance(err, dict):
         return False
@@ -67,14 +67,14 @@ def _is_rate_limit(err: Any) -> bool:
     msg = (err.get("message") or "").lower()
     return code == 429 or "too many" in msg or "rate" in msg or "overloaded" in msg
 
-
 def _is_blocked(err: Any) -> bool:
     if not isinstance(err, dict):
         return False
     msg = (err.get("message") or "").lower()
-    return ("blocked" in msg or "not available" in msg or "upgrade" in msg
-            or "not allowed" in msg or "too many accounts" in msg)
-
+    return (
+        "blocked" in msg or "not available" in msg or "upgrade" in msg
+        or "not allowed" in msg or "too many accounts" in msg
+    )
 
 def _post_rpc(client: httpx.Client, method: str, params: list) -> Any:
     last_err: Optional[Exception] = None
@@ -111,13 +111,11 @@ def _post_rpc(client: httpx.Client, method: str, params: list) -> Any:
                 continue
         if skip:
             continue
-    raise RuntimeError(f"All RPC endpoints failed for {method}: {last_err}")
-
+        raise RuntimeError(f"All RPC endpoints failed for {method}: {last_err}")
 
 def _get_json(client: httpx.Client, url: str, attempt: int = 0) -> Optional[Any]:
     try:
-        r = client.get(url, timeout=HTTP_TIMEOUT,
-                       headers={"Accept": "application/json"})
+        r = client.get(url, timeout=HTTP_TIMEOUT, headers={"Accept": "application/json"})
         if r.status_code == 404:
             return None
         if r.status_code == 429 and attempt < 3:
@@ -136,19 +134,17 @@ def _get_json(client: httpx.Client, url: str, attempt: int = 0) -> Optional[Any]
             return _get_json(client, url, attempt + 1)
         return None
 
-
 # ---------------------------------------------------------------------------
 # Metaplex metadata
 # ---------------------------------------------------------------------------
-
 def derive_metadata_pda(mint_b58: str) -> str:
     from solders.pubkey import Pubkey  # type: ignore
+
     program = Pubkey.from_string(TOKEN_METADATA_PROGRAM_ID)
     mint = Pubkey.from_string(mint_b58)
     pda, _ = Pubkey.find_program_address(
         [b"metadata", bytes(program), bytes(mint)], program)
     return str(pda)
-
 
 def _read_string(buf: bytes, off: int) -> Tuple[str, int]:
     if off + 4 > len(buf):
@@ -159,7 +155,6 @@ def _read_string(buf: bytes, off: int) -> Tuple[str, int]:
         raise ValueError(f"string too long n={n}")
     s = buf[off:off + n].decode("utf-8", errors="replace").rstrip("\x00")
     return s, off + n
-
 
 def parse_metaplex_metadata(data: bytes) -> Dict[str, Any]:
     out: Dict[str, Any] = {"raw_size": len(data)}
@@ -187,14 +182,11 @@ def parse_metaplex_metadata(data: bytes) -> Dict[str, Any]:
     out["is_mutable"] = bool(data[off]); off += 1
     return out
 
-
 # ---------------------------------------------------------------------------
 # Fetchers
 # ---------------------------------------------------------------------------
-
 def fetch_mint_info(client: httpx.Client, mint: str) -> Dict[str, Any]:
-    res = _post_rpc(client, "getAccountInfo",
-                    [mint, {"encoding": "jsonParsed"}])
+    res = _post_rpc(client, "getAccountInfo", [mint, {"encoding": "jsonParsed"}])
     if not res or not res.get("value"):
         raise RuntimeError("Mint account not found")
     val = res["value"]
@@ -211,14 +203,11 @@ def fetch_mint_info(client: httpx.Client, mint: str) -> Dict[str, Any]:
         "extensions": info.get("extensions"),
     }
 
-
 def fetch_token_supply(client: httpx.Client, mint: str) -> Dict[str, Any]:
     res = _post_rpc(client, "getTokenSupply", [mint])
     return res.get("value", {}) if res else {}
 
-
-def fetch_largest_accounts(client: httpx.Client, mint: str,
-                           limit: int = 20) -> List[Dict[str, Any]]:
+def fetch_largest_accounts(client: httpx.Client, mint: str, limit: int = 20) -> List[Dict[str, Any]]:
     try:
         res = _post_rpc(client, "getTokenLargestAccounts", [mint])
     except Exception as e:
@@ -231,23 +220,19 @@ def fetch_largest_accounts(client: httpx.Client, mint: str,
     accs = (res or {}).get("value", []) or []
     return accs[:limit]
 
-
 def fetch_owners_for_token_accounts(
-        client: httpx.Client, addrs: List[str]) -> Dict[str, str]:
+    client: httpx.Client, addrs: List[str]) -> Dict[str, str]:
     if not addrs:
         return {}
-    res = _post_rpc(client, "getMultipleAccounts",
-                    [addrs, {"encoding": "jsonParsed"}])
+    res = _post_rpc(client, "getMultipleAccounts", [addrs, {"encoding": "jsonParsed"}])
     out: Dict[str, str] = {}
     values = (res or {}).get("value", []) or []
     for addr, val in zip(addrs, values):
         owner = ""
         if val and isinstance(val.get("data"), dict):
-            owner = val["data"].get("parsed", {}).get(
-                "info", {}).get("owner") or ""
+            owner = val["data"].get("parsed", {}).get("info", {}).get("owner") or ""
         out[addr] = owner
     return out
-
 
 def fetch_metadata(client: httpx.Client, mint: str) -> Dict[str, Any]:
     pda = derive_metadata_pda(mint)
@@ -264,9 +249,7 @@ def fetch_metadata(client: httpx.Client, mint: str) -> Dict[str, Any]:
         parsed["exists"] = True
         return parsed
     except Exception as e:
-        return {"pda": pda, "exists": True, "parse_error": str(e),
-                "raw_size": len(raw)}
-
+        return {"pda": pda, "exists": True, "parse_error": str(e), "raw_size": len(raw)}
 
 def fetch_deployer(client: httpx.Client, mint: str) -> Optional[Dict[str, Any]]:
     before: Optional[str] = None
@@ -297,14 +280,11 @@ def fetch_deployer(client: httpx.Client, mint: str) -> Optional[Dict[str, Any]]:
     try:
         tx = _post_rpc(
             client, "getTransaction",
-            [oldest_sig, {"encoding": "jsonParsed",
-                          "maxSupportedTransactionVersion": 0}])
+            [oldest_sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}])
     except Exception:
-        return {"deployer": None, "first_signature": oldest_sig,
-                "block_time": oldest_block_time}
+        return {"deployer": None, "first_signature": oldest_sig, "block_time": oldest_block_time}
     if not tx:
-        return {"deployer": None, "first_signature": oldest_sig,
-                "block_time": oldest_block_time}
+        return {"deployer": None, "first_signature": oldest_sig, "block_time": oldest_block_time}
     msg = tx.get("transaction", {}).get("message", {})
     keys = msg.get("accountKeys", []) or []
     deployer: Optional[str] = None
@@ -326,14 +306,11 @@ def fetch_deployer(client: httpx.Client, mint: str) -> Optional[Dict[str, Any]]:
         "slot": tx.get("slot"),
     }
 
-
-def fetch_deployer_history(client: httpx.Client, deployer: str,
-                           max_check: int = 50) -> Dict[str, Any]:
+def fetch_deployer_history(client: httpx.Client, deployer: str, max_check: int = 50) -> Dict[str, Any]:
     if not deployer:
         return {"checked": 0}
     try:
-        sigs = _post_rpc(client, "getSignaturesForAddress",
-                         [deployer, {"limit": max_check}]) or []
+        sigs = _post_rpc(client, "getSignaturesForAddress", [deployer, {"limit": max_check}]) or []
     except Exception:
         return {"checked": 0}
     sample = sigs[:5]
@@ -342,8 +319,7 @@ def fetch_deployer_history(client: httpx.Client, deployer: str,
         try:
             tx = _post_rpc(
                 client, "getTransaction",
-                [s["signature"], {"encoding": "jsonParsed",
-                                  "maxSupportedTransactionVersion": 0}])
+                [s["signature"], {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}])
         except Exception:
             continue
         if not tx:
@@ -355,9 +331,7 @@ def fetch_deployer_history(client: httpx.Client, deployer: str,
             if t and "InitializeMint" in t:
                 initialize_hits += 1
                 break
-    return {"checked": len(sigs), "sampled": len(sample),
-            "initialize_mint_in_sample": initialize_hits}
-
+    return {"checked": len(sigs), "sampled": len(sample), "initialize_mint_in_sample": initialize_hits}
 
 def fetch_dexscreener(client: httpx.Client, mint: str) -> Dict[str, Any]:
     url = f"{DEXSCREENER_BASE}/latest/dex/tokens/{mint}"
@@ -386,7 +360,6 @@ def fetch_dexscreener(client: httpx.Client, mint: str) -> Dict[str, Any]:
         "pairs": pairs[:20],
     }
 
-
 def fetch_jupiter(client: httpx.Client, mint: str) -> Optional[Dict[str, Any]]:
     res = _get_json(client, f"{JUPITER_V2_SEARCH}?query={mint}")
     if not res:
@@ -398,11 +371,129 @@ def fetch_jupiter(client: httpx.Client, mint: str) -> Optional[Dict[str, Any]]:
         return res[0] if res else None
     return res if isinstance(res, dict) else None
 
+def _extract_lp_mint_raydium_v4(data: bytes) -> Optional[str]:
+    """Extract LP mint pubkey from a Raydium V4 AMM pool account.
+    The pool layout has lpMintAddress at offset 496 (32 bytes).
+    """
+    if len(data) < _RAYDIUM_V4_LP_MINT_OFFSET + 32:
+        return None
+    raw = data[_RAYDIUM_V4_LP_MINT_OFFSET : _RAYDIUM_V4_LP_MINT_OFFSET + 32]
+    if not any(b):
+        return None
+    return base58.b58encode(raw).decode("ascii")
+
+def fetch_lp_burn_data(client: httpx.Client, pairs: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Analyze LP burn/lock for token pairs from DexScreener.
+    Returns a dict with burned_pct, locked_pct, unlocked_pct, locker, detail, available.
+    """
+    result: Dict[str, Any] = {
+        "available": False, "burned_pct": 0.0, "locked_pct": 0.0,
+        "unlocked_pct": 100.0, "locker": None, "detail": "",
+    }
+    if not pairs:
+        return result
+    raydium_pools = [p for p in pairs if p.get("dexId") == "raydium"]
+    if not raydium_pools:
+        return result
+    pools_to_check = raydium_pools[:3]
+    total_burned = 0.0
+    total_locked = 0.0
+    total_unlocked = 0.0
+    total_supply = 0.0
+    locker_found: Optional[str] = None
+    for pool in pools_to_check:
+        pair_addr = pool.get("pairAddress")
+        if not pair_addr:
+            continue
+        try:
+            res = _post_rpc(client, "getAccountInfo",
+                            [pair_addr, {"encoding": "base64"}])
+        except Exception:
+            log.warning("Failed getAccountInfo for pool %s: skipping", pair_addr)
+            continue
+        val = (res or {}).get("value")
+        if not val:
+            continue
+        owner = val.get("owner", "")
+        if owner != RAYDIUM_V4_PROGRAM:
+            log.debug("Pool %s not owned by Raydium V4 (%s); skipping", pair_addr, owner)
+            continue
+        data_field = val.get("data")
+        if not data_field or not isinstance(data_field, list):
+            continue
+        try:
+            raw = base64.b64decode(data_field[0])
+        except Exception:
+            continue
+        lp_mint = _extract_lp_mint_raydium_v4(raw)
+        if not lp_mint:
+            continue
+        try:
+            supply_res = _post_rpc(client, "getTokenSupply", [lp_mint])
+        except Exception:
+            log.warning("getTokenSupply failed for LP mint %s", lp_mint)
+            continue
+        supply_val = (supply_res or {}).get("value")
+        if not supply_val:
+            continue
+        try:
+            pool_supply = float(supply_val.get("amount") or 0)
+        except Exception:
+            continue
+        if pool_supply <= 0:
+            continue
+        try:
+            largest_res = _post_rpc(client, "getTokenLargestAccounts", [lp_mint])
+        except Exception:
+            log.warning("getTokenLargestAccounts failed for LP mint %s", lp_mint)
+            continue
+        largest = (largest_res or {}).get("value", []) or []
+        if not largest:
+            continue
+        holder_addrs = [h["address"] for h in largest]
+        try:
+            owners = fetch_owners_for_token_accounts(client, holder_addrs)
+        except Exception:
+            owners = {}
+        for h in largest:
+            addr = h.get("address", "")
+            try:
+                amt = float(h.get("amount") or 0)
+            except Exception:
+                continue
+            owner = owners.get(addr, "")
+            if addr in KNOWN_BURN_ADDRESSES:
+                total_burned += amt
+            elif owner in KNOWN_LOCKER_ADDRESSES:
+                total_locked += amt
+                if locker_found is None:
+                    locker_found = KNOWN_LOCKER_ADDRESSES[owner]
+            else:
+                total_unlocked += amt
+        total_supply = max(total_supply, pool_supply)
+    if total_supply <= 0:
+        return result
+    burned_pct = (total_burned / total_supply) * 100.0
+    locked_pct = (total_locked / total_supply) * 100.0
+    unlocked_pct = (total_unlocked / total_supply) * 100.0
+    result["available"] = True
+    result["burned_pct"] = round(burned_pct, 1)
+    result["locked_pct"] = round(locked_pct, 1)
+    result["unlocked_pct"] = round(unlocked_pct, 1)
+    result["locker"] = locker_found
+    parts = []
+    parts.append(f"{burned_pct:.1f}% burned")
+    if locked_pct > 0:
+        locker_str = f" ({locker_found})" if locker_found else ""
+        parts.append(f"{locked_pct:.1f}% locked{locker_str}")
+    if unlocked_pct > 0:
+        parts.append(f"{unlocked_pct:.1f}% unlocked")
+    result["detail"] = ", ".join(parts)
+    return result
 
 # ---------------------------------------------------------------------------
 # Risk scoring
 # ---------------------------------------------------------------------------
-
 @dataclass
 class RiskCheck:
     id: str
@@ -410,7 +501,10 @@ class RiskCheck:
     status: str
     detail: str
     weight: int
-
+    burned_pct: Optional[float] = None
+    locked_pct: Optional[float] = None
+    unlocked_pct: Optional[float] = None
+    locker: Optional[str] = None
 
 def _holder_label(owner: Optional[str], address: str) -> str:
     target = owner or address
@@ -423,39 +517,36 @@ def _holder_label(owner: Optional[str], address: str) -> str:
         return "liquidity_pool"
     return "wallet"
 
-
 def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
     checks: List[RiskCheck] = []
     mi = report.get("mint_info") or {}
     mint_auth = mi.get("mint_authority")
     freeze_auth = mi.get("freeze_authority")
-
     checks.append(RiskCheck(
-        "mint_authority", "Mint Authority Revoked",
+        "mint_authority",
+        "Mint Authority Revoked",
         "pass" if mint_auth is None else "fail",
         "Nobody can mint new tokens." if mint_auth is None
-        else f"Mint authority is set to {mint_auth}.", 20))
+        else f"Mint authority is set to {mint_auth}.",
+        20))
     checks.append(RiskCheck(
-        "freeze_authority", "Freeze Authority Revoked",
+        "freeze_authority",
+        "Freeze Authority Revoked",
         "pass" if freeze_auth is None else "fail",
         "Nobody can freeze token transfers." if freeze_auth is None
-        else f"Freeze authority is set to {freeze_auth}.", 15))
-
+        else f"Freeze authority is set to {freeze_auth}.",
+        15))
     md = report.get("metadata") or {}
     if md.get("exists") and "is_mutable" in md:
         if md["is_mutable"] is False:
             checks.append(RiskCheck("metadata_immutable", "Metadata Immutable",
-                                    "pass",
-                                    "Token metadata cannot be changed.", 10))
+                                    "pass", "Token metadata cannot be changed.", 10))
         else:
             checks.append(RiskCheck("metadata_immutable", "Metadata Immutable",
-                                    "fail",
-                                    "Metadata is mutable; name/symbol/URI can be changed.", 10))
+                                    "fail", "Metadata is mutable; name/symbol/URI can be changed.", 10))
     else:
         checks.append(RiskCheck("metadata_immutable", "Metadata Immutable",
-                                "unknown",
-                                "Metadata not found or not parseable.", 0))
-
+                                "unknown", "Metadata not found or not parseable.", 0))
     holders = report.get("holders") or []
     try:
         supply = float(mi.get("supply") or 0)
@@ -467,26 +558,20 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
         top_pct = top10 / supply * 100.0
     jup = report.get("jupiter") or {}
     audit = (jup.get("audit") or {}) if isinstance(jup, dict) else {}
-    if top_pct is None and isinstance(audit.get("topHoldersPercentage"),
-                                      (int, float)):
+    if top_pct is None and isinstance(audit.get("topHoldersPercentage"), (int, float)):
         top_pct = float(audit["topHoldersPercentage"])
-
     if top_pct is None:
         checks.append(RiskCheck("top_holders", "Top Holders Healthy",
                                 "unknown", "Holder data unavailable.", 0))
     elif top_pct < 30:
-        checks.append(RiskCheck("top_holders", "Top Holders Healthy",
-                                "pass",
+        checks.append(RiskCheck("top_holders", "Top Holders Healthy", "pass",
                                 f"Top holders hold {top_pct:.2f}% of supply.", 15))
     elif top_pct < 60:
-        checks.append(RiskCheck("top_holders", "Top Holders Healthy",
-                                "warn",
+        checks.append(RiskCheck("top_holders", "Top Holders Healthy", "warn",
                                 f"Top holders hold {top_pct:.2f}% (medium concentration).", 15))
     else:
-        checks.append(RiskCheck("top_holders", "Top Holders Healthy",
-                                "fail",
+        checks.append(RiskCheck("top_holders", "Top Holders Healthy", "fail",
                                 f"Top holders hold {top_pct:.2f}% (very concentrated).", 15))
-
     dex = report.get("dexscreener") or {}
     liq = float(dex.get("total_liquidity_usd") or 0)
     if liq <= 0 and isinstance(jup.get("liquidity"), (int, float)):
@@ -496,26 +581,41 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
                                 "fail", "No DEX liquidity found.", 15))
     elif liq < 10_000:
         checks.append(RiskCheck("liquidity", "Has DEX Liquidity",
-                                "fail",
-                                f"Very low liquidity: ${liq:,.0f}.", 15))
+                                "fail", f"Very low liquidity: ${liq:,.0f}.", 15))
     elif liq < 100_000:
         checks.append(RiskCheck("liquidity", "Has DEX Liquidity",
-                                "warn",
-                                f"Low liquidity: ${liq:,.0f}.", 15))
+                                "warn", f"Low liquidity: ${liq:,.0f}.", 15))
     else:
         checks.append(RiskCheck("liquidity", "Has DEX Liquidity",
-                                "pass",
-                                f"Healthy liquidity: ${liq:,.0f}.", 15))
-
-    lp_status = "unknown"
-    lp_detail = "LP burn/lock not verified."
-    primary = (dex.get("primary_pair") or {})
-    if primary:
-        lp_status = "warn"
-        lp_detail = "DEX pair found. Automated LP burn/lock detection is best-effort."
-    checks.append(RiskCheck("lp_locked", "LP Burned / Locked", lp_status,
-                            lp_detail, 5))
-
+                                "pass", f"Healthy liquidity: ${liq:,.0f}.", 15))
+    lp_data = report.get("lp_burn") or {}
+    if lp_data.get("available"):
+        burned = float(lp_data.get("burned_pct") or 0)
+        locked = float(lp_data.get("locked_pct") or 0)
+        locker = lp_data.get("locker")
+        detail = lp_data.get("detail", "")
+        if burned >= 90:
+            lp_status = "pass"
+            lp_weight = 0
+            lp_detail = detail
+        elif locked >= 80:
+            lp_status = "warn"
+            lp_weight = 12
+            lp_detail = detail
+        else:
+            lp_status = "fail"
+            lp_weight = 25
+            lp_detail = detail
+        checks.append(RiskCheck(
+            "lp_burn", "Liquidity Burn/Lock", lp_status,
+            lp_detail, lp_weight,
+            burned_pct=burned, locked_pct=locked,
+            unlocked_pct=float(lp_data.get("unlocked_pct") or 0),
+            locker=locker))
+    else:
+        checks.append(RiskCheck(
+            "lp_burn", "Liquidity Burn/Lock", "warn",
+            "Unable to verify — treat as unverified.", 12))
     deployer = report.get("deployer") or {}
     history = report.get("deployer_history") or {}
     init_hits = (history or {}).get("initialize_mint_in_sample", 0) or 0
@@ -531,16 +631,18 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
         if flagged_high:
             checks.append(RiskCheck(
                 "deployer_rep", "Deployer Reputation", "fail",
-                f"Deployer launched many tokens (devMints={dev_mints}, recent={init_hits}).", 5))
+                f"Deployer launched many tokens (devMints={dev_mints}, recent={init_hits}).",
+                5))
         elif flagged_low:
             checks.append(RiskCheck(
                 "deployer_rep", "Deployer Reputation", "warn",
-                f"Deployer launched a few tokens (devMints={dev_mints}, recent={init_hits}).", 5))
+                f"Deployer launched a few tokens (devMints={dev_mints}, recent={init_hits}).",
+                5))
         else:
             checks.append(RiskCheck(
                 "deployer_rep", "Deployer Reputation", "pass",
-                f"No suspicious deployer pattern (devMints={dev_mints}, recent={init_hits}).", 5))
-
+                f"No suspicious deployer pattern (devMints={dev_mints}, recent={init_hits}).",
+                5))
     earned = 0
     max_score = 0
     for c in checks:
@@ -552,7 +654,6 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
     pct = int(round((earned / max_score) * 100)) if max_score else 0
     pct = max(0, min(100, pct))
     label = "Good" if pct >= 80 else "Warning" if pct >= 50 else "Danger"
-
     return {
         "score": pct,
         "max_score": 100,
@@ -561,11 +662,9 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
         "checks": [asdict(c) for c in checks],
     }
 
-
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
-
 def scan_mint(mint: str) -> Dict[str, Any]:
     warnings: List[str] = []
     out: Dict[str, Any] = {"mint": mint, "warnings": warnings}
@@ -611,7 +710,6 @@ def scan_mint(mint: str) -> Dict[str, Any]:
         except Exception as e:
             warnings.append(f"holders: {e}")
         out["holders"] = holders_out
-
         try:
             out["metadata"] = fetch_metadata(client, mint)
         except Exception as e:
@@ -624,8 +722,7 @@ def scan_mint(mint: str) -> Dict[str, Any]:
             out["deployer"] = None
         try:
             depl = (out.get("deployer") or {}).get("deployer") if out.get("deployer") else None
-            out["deployer_history"] = (fetch_deployer_history(client, depl)
-                                       if depl else None)
+            out["deployer_history"] = (fetch_deployer_history(client, depl) if depl else None)
         except Exception as e:
             warnings.append(f"deployer_history: {e}")
             out["deployer_history"] = None
@@ -639,6 +736,13 @@ def scan_mint(mint: str) -> Dict[str, Any]:
         except Exception as e:
             warnings.append(f"jupiter: {e}")
             out["jupiter"] = None
-
-    out["risk"] = compute_risk(out)
-    return out
+        lp_burn: Dict[str, Any] = {}
+        try:
+            dex = out.get("dexscreener") or {}
+            pairs = dex.get("pairs") or []
+            lp_burn = fetch_lp_burn_data(client, pairs)
+        except Exception as e:
+            log.warning("lp_burn analysis failed: %s", e)
+        out["lp_burn"] = lp_burn
+        out["risk"] = compute_risk(out)
+        return out
