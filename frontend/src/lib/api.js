@@ -13,6 +13,11 @@ export async function scanMint(mintAddress) {
   return data;
 }
 
+export async function fetchBundles(mintAddress) {
+  const { data } = await api.get(`/bundles/${mintAddress}`);
+  return data;
+}
+
 export async function health() {
   const { data } = await api.get("/health");
   return data;
