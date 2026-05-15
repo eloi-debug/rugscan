@@ -51,3 +51,30 @@ export async function removeFromWatchlist(mintAddress) {
   const { data } = await api.delete(`/watchlist/${mintAddress}`);
   return data; // { ok: true, mint }
 }
+
+// ---------------------------------------------------------------------------
+// Watchlist alerts (mute / snooze / log)
+// ---------------------------------------------------------------------------
+
+export async function snoozeAlerts(mintAddress, hours = 1) {
+  const { data } = await api.post("/alerts/snooze", {
+    mint: mintAddress,
+    hours,
+  });
+  return data; // { ok: true, snoozed_until }
+}
+
+export async function muteAlerts(mintAddress, muted) {
+  const { data } = await api.post("/alerts/mute", {
+    mint: mintAddress,
+    muted,
+  });
+  return data; // { ok: true, muted }
+}
+
+export async function fetchAlertLog(limit = 50, mint = null) {
+  const params = { limit };
+  if (mint) params.mint = mint;
+  const { data } = await api.get("/alerts/log", { params });
+  return data; // { alerts: [...], count }
+}

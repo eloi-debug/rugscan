@@ -30,6 +30,7 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 import httpx
 
 from services import fib_analyzer
+from services import alert_dispatcher
 
 log = logging.getLogger("rugscan.liquidity_watcher")
 
@@ -67,6 +68,12 @@ DEAD_FLOOR_USD = 2_000.0
 AUTO_REMOVE_AFTER_CRITICAL_SECONDS = 24 * 3600   # drop 24h after a critical alert
 AUTO_REMOVE_STALE_SECONDS = 7 * 24 * 3600        # drop after 7 days w/ no bleed
 AUTO_REMOVE_DEAD_SECONDS = 60 * 60               # drop after 1h sustained dead
+
+# Force a fresh DexScreener token-level lookup (not just the cached pair
+# poll) at this cadence. Catches silent liquidity migrations where the old
+# pair still answers but is no longer the deepest pool. Edge case flagged
+# in the F1 design review.
+PAIR_RESOLVE_INTERVAL_SECONDS = 15 * 60
 
 
 def _now() -> float:
@@ -172,6 +179,22 @@ class WatchedToken:
         "history",
         # Fibonacci entry-signal module (opt-in per token).
         "track_fib", "price_history", "fib_state", "last_entry_signal_ts",
+        # Set of Fib level keys ("382", "500", "618", "786") already crossed
+        # in the current swing. Reset whenever a new swing forms
+        # (entry_swing_high cleared). Used by the alert dispatcher to fire
+        # "first sample at or below level since last reset" semantics.
+        "levels_crossed_this_swing",
+        # When we last forced a pair re-resolve, regardless of whether the
+        # pair_address actually changed. Used to drive the 15-min cadence.
+        "last_pair_resolve_at",
+        # Last time we sent a Telegram alert for each (mint, signal-type)
+        # so the dispatcher can enforce per-mint cooldowns. Keyed by:
+        #   "fib_entry", "bleed_bleeding", "bleed_critical", "bleed_dead"
+        "last_alert_at",
+        # User-driven controls (set via /api/alerts/*):
+        # If `snoozed_until` > now, drop all alerts for this mint silently.
+        # If `muted` is True, drop alerts indefinitely until unmuted.
+        "snoozed_until", "muted",
     )
 
     def __init__(self, mint: str, pair: Dict[str, Any], track_fib: bool = False):
@@ -211,6 +234,11 @@ class WatchedToken:
             self.price_history.append(sample)
         self.fib_state: Optional[Dict[str, Any]] = None
         self.last_entry_signal_ts: Optional[float] = None
+        self.levels_crossed_this_swing: set = set()
+        self.last_pair_resolve_at: float = now
+        self.last_alert_at: Dict[str, float] = {}
+        self.snoozed_until: Optional[float] = None
+        self.muted: bool = False
 
     # ---- persistence ----
 
@@ -232,6 +260,14 @@ class WatchedToken:
             "baseline_liq": self.baseline_liq,
             "peak_liq": self.peak_liq,
             "track_fib": self.track_fib,
+            # Persist alert dedupe state so restarts don't double-fire alerts
+            # within the same swing or cooldown window. (Edge case caught in
+            # the F1 design review.)
+            "last_entry_signal_ts": self.last_entry_signal_ts,
+            "levels_crossed_this_swing": sorted(self.levels_crossed_this_swing),
+            "last_alert_at": self.last_alert_at,
+            "snoozed_until": self.snoozed_until,
+            "muted": self.muted,
         }
 
     @classmethod
@@ -262,11 +298,19 @@ class WatchedToken:
         self.last_bleed_at = None
         self.last_tier_change_at = _now()
         self.history = deque(maxlen=HISTORY_MAX_TICKS)
-        # Rehydrated Fib state — empty, will repopulate on next poll.
+        # Rehydrated Fib state — the analyzer state itself rebuilds on next
+        # poll, but the alert-dedupe anchors must survive restarts so we
+        # don't re-fire alerts the user already saw.
         self.track_fib = bool(raw.get("track_fib", False))
         self.price_history = deque(maxlen=PRICE_HISTORY_MAX)
         self.fib_state = None
-        self.last_entry_signal_ts = None
+        self.last_entry_signal_ts = raw.get("last_entry_signal_ts")
+        crossed = raw.get("levels_crossed_this_swing") or []
+        self.levels_crossed_this_swing = set(crossed)
+        self.last_pair_resolve_at = _now()
+        self.last_alert_at = dict(raw.get("last_alert_at") or {})
+        self.snoozed_until = raw.get("snoozed_until")
+        self.muted = bool(raw.get("muted", False))
         return self
 
     # ---- API serialization ----
@@ -327,6 +371,11 @@ class WatchedToken:
             "history": list(self.history),
             "track_fib": self.track_fib,
             "fib": fib_payload,
+            "alerts": {
+                "muted": self.muted,
+                "snoozed_until": self.snoozed_until,
+                "last_alert_at": dict(self.last_alert_at),
+            },
         }
 
 
@@ -517,6 +566,42 @@ class WatchlistRegistry:
             log.info("watchlist track_fib: mint=%s -> %s", mint, tok.track_fib)
             return tok.to_api()
 
+    async def set_snooze(
+        self, mint: str, hours: float
+    ) -> Optional[Dict[str, Any]]:
+        """Snooze all alerts for `mint` for `hours` hours (0 to clear).
+        Returns the updated to_api() dict or None if not on watchlist.
+        """
+        await self.load_from_disk()
+        async with self._lock:
+            tok = self._tokens.get(mint)
+            if not tok:
+                return None
+            tok.snoozed_until = (
+                _now() + max(0.0, float(hours)) * 3600.0 if hours > 0 else None
+            )
+            await self._save_to_disk_unlocked()
+            log.info(
+                "alerts snooze: mint=%s hours=%s until=%s",
+                mint, hours, tok.snoozed_until,
+            )
+            return tok.to_api()
+
+    async def set_muted(
+        self, mint: str, muted: bool
+    ) -> Optional[Dict[str, Any]]:
+        """Permanently mute/unmute alerts for `mint`. Returns updated
+        to_api() dict or None."""
+        await self.load_from_disk()
+        async with self._lock:
+            tok = self._tokens.get(mint)
+            if not tok:
+                return None
+            tok.muted = bool(muted)
+            await self._save_to_disk_unlocked()
+            log.info("alerts mute: mint=%s muted=%s", mint, tok.muted)
+            return tok.to_api()
+
     async def remove(self, mint: str) -> bool:
         await self.load_from_disk()
         async with self._lock:
@@ -543,7 +628,16 @@ class WatchlistRegistry:
 
         If `pair` is None the poll failed; we still mark `last_checked_at`
         so we don't hammer DexScreener but we leave state unchanged.
+
+        Alert dispatch (Telegram) is computed under the lock but actually
+        sent after releasing it, so a slow Telegram call doesn't stall
+        other watcher state mutations.
         """
+        # `pending_alerts` collects (trigger_type, extra) tuples to fire
+        # outside the lock once mutation is done.
+        pending_alerts: List[Tuple[str, Dict[str, Any]]] = []
+        token_snapshot: Optional[Dict[str, Any]] = None
+
         async with self._lock:
             tok = self._tokens.get(mint)
             if not tok:
@@ -580,6 +674,7 @@ class WatchlistRegistry:
             if tok.prev_token_reserve and tok.prev_token_reserve > 0 and new_tok is not None:
                 token_drop_pct = (tok.prev_token_reserve - new_tok) / tok.prev_token_reserve * 100.0
 
+            prev_tier = tok.tier
             new_tier, reason = _tier_for(
                 current=new_liq,
                 baseline=tok.baseline_liq,
@@ -599,7 +694,17 @@ class WatchlistRegistry:
 
             tok.history.append({"ts": now, "liq": new_liq})
 
+            # Bleed alert: fire only on transition INTO an alertable tier.
+            # This naturally dedupes "still bleeding" repeats; the per-mint
+            # 15-min cooldown in the dispatcher handles transitional flicker.
+            if new_tier != prev_tier and new_tier in (
+                "watch", "bleeding", "critical", "dead"
+            ):
+                pending_alerts.append((f"bleed_{new_tier}", {}))
+
             # Fibonacci entry-signal pass — opt-in per token.
+            prev_signal = (tok.fib_state or {}).get("signal") if tok.fib_state else None
+            prev_swing_high = (tok.fib_state or {}).get("entry_swing_high") if tok.fib_state else None
             if tok.track_fib and tok.price_history:
                 try:
                     new_fib = fib_analyzer.analyze(
@@ -607,16 +712,103 @@ class WatchlistRegistry:
                         previous_state=tok.fib_state,
                     )
                     new_fib = fib_analyzer.carry_forward(new_fib, tok.fib_state)
-                    if new_fib.get("signal") == "entry":
+                    new_signal = new_fib.get("signal")
+                    new_swing_high = new_fib.get("entry_swing_high")
+
+                    # Reset crossed-level tracker when the swing changes
+                    # (carry_forward cleared entry_swing_high → new higher
+                    # high formed). "First sample at or below level since
+                    # last reset" semantics, per F1 spec.
+                    if prev_swing_high and not new_swing_high:
+                        tok.levels_crossed_this_swing = set()
+
+                    # Fib entry signal — fires once per swing (analyzer
+                    # dedupes via entry_swing_high anchor).
+                    if new_signal == "entry" and prev_signal != "entry":
                         tok.last_entry_signal_ts = now
                         log.info(
                             "fib entry signal: mint=%s symbol=%s reason=%s",
                             tok.mint, tok.symbol, new_fib.get("reason"),
                         )
+                        pending_alerts.append(("fib_entry", {}))
+
+                    # Fib invalidated — fire on first transition.
+                    if new_signal == "invalidated" and prev_signal != "invalidated":
+                        pending_alerts.append(("fib_invalidated", {}))
+
+                    # Fib zone watching — fire per newly-crossed active zone
+                    # (500_618 or 618_786). "First sample at or below level
+                    # since last reset" semantics: we only enter once per
+                    # zone per swing. Above_382 / 382_500 are too shallow to
+                    # alert on.
+                    if new_signal in ("watching_zone", "entry"):
+                        current_zone = new_fib.get("current_zone")
+                        active_zones = ("500_618", "618_786")
+                        if (
+                            current_zone in active_zones
+                            and current_zone not in tok.levels_crossed_this_swing
+                        ):
+                            tok.levels_crossed_this_swing.add(current_zone)
+                            # Don't double up: entry already alerts on the
+                            # same condition.
+                            if new_signal != "entry":
+                                pending_alerts.append(
+                                    ("fib_watching",
+                                     {"fib_level": current_zone})
+                                )
+
                     tok.fib_state = new_fib
                 except Exception as exc:
                     log.warning(
                         "fib analyzer failed for %s: %s", tok.mint, exc
+                    )
+
+            # Snapshot for dispatch (must capture under lock so async send
+            # doesn't race a concurrent mutation).
+            if pending_alerts:
+                token_snapshot = tok.to_api()
+                # Save now — dedupe anchors must hit disk before any send
+                # so a crash mid-dispatch can't replay alerts on restart.
+                await self._save_to_disk_unlocked()
+
+        # ---- Dispatch outside the lock ----
+        if pending_alerts and token_snapshot is not None:
+            async with self._lock:
+                tok = self._tokens.get(mint)
+                last_alert_at = tok.last_alert_at if tok else {}
+                muted = tok.muted if tok else False
+                snoozed = tok.snoozed_until if tok else None
+            for trigger_type, extra in pending_alerts:
+                try:
+                    result = await alert_dispatcher.dispatch_alert(
+                        trigger_type=trigger_type,
+                        token_api=token_snapshot,
+                        last_alert_at=last_alert_at,
+                        muted=muted,
+                        snoozed_until=snoozed,
+                        extra=extra,
+                    )
+                    if result.sent:
+                        log.info(
+                            "alert sent: type=%s mint=%s alert_id=%s",
+                            trigger_type, mint, result.alert_id,
+                        )
+                        # last_alert_at was mutated in-place by dispatcher.
+                        # Persist the updated cooldown anchor.
+                        async with self._lock:
+                            cur = self._tokens.get(mint)
+                            if cur:
+                                cur.last_alert_at = dict(last_alert_at)
+                            await self._save_to_disk_unlocked()
+                    else:
+                        log.debug(
+                            "alert suppressed: type=%s mint=%s reason=%s",
+                            trigger_type, mint, result.reason,
+                        )
+                except Exception as exc:
+                    log.exception(
+                        "alert dispatch failed for %s %s: %s",
+                        trigger_type, mint, exc,
                     )
 
     async def _cleanup(self) -> None:
@@ -737,17 +929,30 @@ async def _watcher_loop() -> None:
                 # Resolve mint -> latest pair via the batched endpoint, keeping
                 # a fallback for pairs that have rotated/disappeared.
                 fresh = await _fetch_pairs_batch(pair_addrs)
+                now = _now()
                 for tok in due:
                     pair = fresh.get(tok.pair_address) if tok.pair_address else None
-                    if not pair:
-                        # Pair may have been moved/rotated — fall back to a
-                        # mint-level lookup to find the new deepest pair.
-                        pair = await _fetch_best_solana_pair(tok.mint)
-                        if pair:
-                            new_addr = pair.get("pairAddress")
+                    # Forced periodic re-resolve: catches silent liquidity
+                    # migrations where the old pair still answers but is no
+                    # longer the deepest pool.
+                    needs_forced_resolve = (
+                        now - (tok.last_pair_resolve_at or 0)
+                        >= PAIR_RESOLVE_INTERVAL_SECONDS
+                    )
+                    if not pair or needs_forced_resolve:
+                        fresh_pair = await _fetch_best_solana_pair(tok.mint)
+                        if fresh_pair:
+                            new_addr = fresh_pair.get("pairAddress")
                             if new_addr and new_addr != tok.pair_address:
+                                log.info(
+                                    "pair re-resolved: mint=%s old=%s new=%s dex=%s",
+                                    tok.mint, tok.pair_address, new_addr,
+                                    fresh_pair.get("dexId"),
+                                )
                                 tok.pair_address = new_addr
-                                tok.dex_id = pair.get("dexId")
+                                tok.dex_id = fresh_pair.get("dexId")
+                            pair = fresh_pair
+                        tok.last_pair_resolve_at = now
                     await REGISTRY._apply_tick(tok.mint, pair)
             await REGISTRY._cleanup()
         except Exception as exc:
