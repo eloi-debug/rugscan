@@ -7,6 +7,7 @@ import {
   HelpCircle,
   ArrowDownRight,
   ArrowUpRight,
+  Search,
 } from "lucide-react";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "./ui/card";
 import { Badge } from "./ui/badge";
@@ -24,9 +25,19 @@ function verdictMeta(verdict) {
       return { variant: "warning", icon: AlertTriangle, label: "Suspicious" };
     case "safe":
       return { variant: "success", icon: ShieldCheck, label: "Safe" };
+    case "unverified_but_tradeable":
+      return { variant: "warning", icon: Search, label: "Unverified" };
     default:
       return { variant: "muted", icon: HelpCircle, label: "Unknown" };
   }
+}
+
+function strategyMeta(strategy) {
+  if (strategy === "dexscreener-direct")
+    return { label: "DexScreener-direct", variant: "primary" };
+  if (strategy === "smart")
+    return { label: "Smart route", variant: "muted" };
+  return null;
 }
 
 function fmtPct(value, decimals = 2) {
@@ -202,10 +213,30 @@ export function HoneypotCard({ honeypot }) {
         <CardDescription>
           Simulates a {testSol} SOL buy and an immediate sell through Jupiter v6 to
           detect tokens that can be bought but not sold, or that bleed value on exit.
+          {honeypot.verdict === "unverified_but_tradeable" ? (
+            <>
+              {" "}Jupiter currently has no route for this mint, but DexScreener
+              shows a real market — verify the sell side manually.
+            </>
+          ) : null}
         </CardDescription>
       </CardHeader>
       <CardContent>
         <div className="space-y-4">
+          {/* Route strategy (when relevant) */}
+          {(() => {
+            const sm = strategyMeta(honeypot.strategy);
+            if (!sm) return null;
+            return (
+              <div className="flex items-center gap-2 text-[11px]">
+                <span className="text-[hsl(var(--muted))] uppercase tracking-wider">
+                  Route
+                </span>
+                <Badge variant={sm.variant}>{sm.label}</Badge>
+              </div>
+            );
+          })()}
+
           {/* Stat tiles */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
             <Stat
