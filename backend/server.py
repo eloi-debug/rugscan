@@ -1,10 +1,13 @@
 """FastAPI backend for the Solana Token Risk Scanner.
 
 Endpoints:
-  GET  /api/health
-  POST /api/scan { mint_address: str }               -> full risk report
-  POST /api/scan/bundles { mint_address: str }        -> scan + BRI bundle analysis
-  GET  /api/bundles/{mint}                            -> BRI-only report (fast path)
+  GET    /api/health
+  POST   /api/scan { mint_address: str }              -> full risk report
+  POST   /api/scan/bundles { mint_address: str }      -> scan + BRI bundle analysis
+  GET    /api/bundles/{mint}                          -> BRI-only report (fast path)
+  GET    /api/watchlist                               -> liquidity bleed monitor list
+  POST   /api/watchlist { mint_address: str }         -> add a mint to the watchlist
+  DELETE /api/watchlist/{mint}                        -> remove a mint from the watchlist
 """
 from __future__ import annotations
 
@@ -24,6 +27,10 @@ load_dotenv()  # load /app/backend/.env
 
 from services.scanner import scan_mint  # noqa: E402
 from services.bundle_detector import analyze_bundles  # noqa: E402
+from services.liquidity_watcher import (  # noqa: E402
+    REGISTRY as LIQUIDITY_REGISTRY,
+    start_background_watcher,
+)
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -178,6 +185,53 @@ def bundles_only(mint: str) -> Dict[str, Any]:
     }
     _cache_set(_bundle_cache, mint, out)
     return out
+
+
+@app.on_event("startup")
+async def _startup_liquidity_watcher() -> None:
+    """Boot the liquidity bleed monitor background loop on app startup."""
+    try:
+        await LIQUIDITY_REGISTRY.load_from_disk()
+        start_background_watcher()
+    except Exception as exc:
+        log.warning("liquidity watcher failed to start: %s", exc)
+
+
+@app.get("/api/watchlist")
+async def watchlist_list() -> Dict[str, Any]:
+    """List all tokens currently being watched, with tier + deltas + history.
+
+    The frontend polls this every ~15s to render the Liquidity Bleed dashboard
+    and to detect tier transitions for browser notifications.
+    """
+    items = await LIQUIDITY_REGISTRY.list()
+    return {"tokens": items, "count": len(items)}
+
+
+@app.post("/api/watchlist")
+async def watchlist_add(req: ScanRequest) -> Dict[str, Any]:
+    """Add a mint to the watchlist. Resolves the deepest Solana pair from
+    DexScreener and uses its current liquidity as the baseline.
+    """
+    mint = _validate_mint(req.mint_address)
+    try:
+        token = await LIQUIDITY_REGISTRY.add(mint)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        log.exception("watchlist add failed for %s: %s", mint, exc)
+        raise HTTPException(status_code=500, detail=f"Failed to add: {exc}")
+    return {"token": token}
+
+
+@app.delete("/api/watchlist/{mint}")
+async def watchlist_remove(mint: str) -> Dict[str, Any]:
+    """Stop watching a mint."""
+    mint = _validate_mint(mint)
+    removed = await LIQUIDITY_REGISTRY.remove(mint)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Mint not on watchlist.")
+    return {"ok": True, "mint": mint}
 
 
 if __name__ == "__main__":

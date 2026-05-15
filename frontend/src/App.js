@@ -18,6 +18,7 @@ import { RecentScansDrawer } from "./components/RecentScansDrawer";
 import { ResultsSkeleton } from "./components/ResultsSkeleton";
 import { BundleAnalysisCard } from "./components/BundleAnalysisCard";
 import { HoneypotCard } from "./components/HoneypotCard";
+import { LiquidityBleedDashboard } from "./components/LiquidityBleedDashboard";
 import { scanMint } from "./lib/api";
 import { loadRecent, saveRecent, clearRecent } from "./lib/recent";
 
@@ -194,8 +195,14 @@ export default function App() {
         <main className="container mx-auto px-4 sm:px-6 max-w-[1200px] relative z-10">
           {/* Hero / scanner */}
           {!hasReport && !scanning ? <HeroSummary /> : null}
+
+          {/* Liquidity Bleed Monitor — persistent, independent of any scan. */}
+          <section className={`${hasReport || scanning ? "pt-6" : "pt-2"} pb-4`}>
+            <LiquidityBleedDashboard />
+          </section>
+
           <section
-            className={`${hasReport || scanning ? "pt-6 pb-6" : "pb-10"}`}
+            className={`${hasReport || scanning ? "pt-2 pb-6" : "pb-10"}`}
           >
             <Card className="p-4 sm:p-5">
               <MintScanner
