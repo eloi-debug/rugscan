@@ -29,6 +29,8 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import httpx
 
+from services import fib_analyzer
+
 log = logging.getLogger("rugscan.liquidity_watcher")
 
 # ---------------------------------------------------------------------------
@@ -52,6 +54,11 @@ TICK_INTERVAL_SECONDS = 30
 
 # How many ticks of history to keep per pair (for sparkline rendering).
 HISTORY_MAX_TICKS = 60
+
+# How many price/volume samples we keep for Fibonacci analysis. Must be at
+# least fib_analyzer.DEFAULT_LOOKBACK (currently 30); we keep a little more
+# to give the analyzer headroom and to render a clean ladder visualization.
+PRICE_HISTORY_MAX = 60
 
 # Floor below which a pool is effectively dead.
 DEAD_FLOOR_USD = 2_000.0
@@ -163,9 +170,11 @@ class WatchedToken:
         "tier", "reason", "last_critical_at",
         "last_bleed_at", "last_tier_change_at",
         "history",
+        # Fibonacci entry-signal module (opt-in per token).
+        "track_fib", "price_history", "fib_state", "last_entry_signal_ts",
     )
 
-    def __init__(self, mint: str, pair: Dict[str, Any]):
+    def __init__(self, mint: str, pair: Dict[str, Any], track_fib: bool = False):
         now = _now()
         self.mint = mint
         self.pair_address = pair.get("pairAddress")
@@ -192,14 +201,25 @@ class WatchedToken:
         self.last_tier_change_at = now
         self.history: Deque[Dict[str, float]] = deque(maxlen=HISTORY_MAX_TICKS)
         self.history.append({"ts": now, "liq": liq})
+        # Fib module state.
+        self.track_fib: bool = bool(track_fib)
+        self.price_history: Deque[Dict[str, float]] = deque(
+            maxlen=PRICE_HISTORY_MAX
+        )
+        sample = _build_price_sample(now, pair)
+        if sample:
+            self.price_history.append(sample)
+        self.fib_state: Optional[Dict[str, Any]] = None
+        self.last_entry_signal_ts: Optional[float] = None
 
     # ---- persistence ----
 
     def to_persist(self) -> Dict[str, Any]:
         """Subset that's safe and useful to persist across restarts.
 
-        We don't persist the in-memory `history` ring buffer or transient
-        per-tick deltas — those rebuild naturally after a restart.
+        We don't persist the in-memory `history` ring buffer, the Fib
+        price series, or transient per-tick deltas — those rebuild
+        naturally after a restart.
         """
         return {
             "mint": self.mint,
@@ -211,6 +231,7 @@ class WatchedToken:
             "added_at": self.added_at,
             "baseline_liq": self.baseline_liq,
             "peak_liq": self.peak_liq,
+            "track_fib": self.track_fib,
         }
 
     @classmethod
@@ -241,6 +262,11 @@ class WatchedToken:
         self.last_bleed_at = None
         self.last_tier_change_at = _now()
         self.history = deque(maxlen=HISTORY_MAX_TICKS)
+        # Rehydrated Fib state — empty, will repopulate on next poll.
+        self.track_fib = bool(raw.get("track_fib", False))
+        self.price_history = deque(maxlen=PRICE_HISTORY_MAX)
+        self.fib_state = None
+        self.last_entry_signal_ts = None
         return self
 
     # ---- API serialization ----
@@ -257,6 +283,21 @@ class WatchedToken:
         delta_prev = (
             (cur - prev) / prev * 100.0 if prev and prev > 0 else None
         )
+
+        # Build the Fib payload only when tracking is enabled. We strip the
+        # internal `entry_swing_high` dedupe anchor — it's not useful to the
+        # frontend and would just be noise.
+        fib_payload: Optional[Dict[str, Any]] = None
+        if self.track_fib:
+            state = self.fib_state or {}
+            fib_payload = {
+                k: v for k, v in state.items() if k != "entry_swing_high"
+            }
+            # Always include the recent price/volume history so the UI can
+            # render a Fib ladder with the current dot positioned correctly.
+            fib_payload["samples"] = list(self.price_history)
+            fib_payload["last_entry_signal_ts"] = self.last_entry_signal_ts
+
         return {
             "mint": self.mint,
             "pair_address": self.pair_address,
@@ -284,7 +325,46 @@ class WatchedToken:
             "last_bleed_at": self.last_bleed_at,
             "last_tier_change_at": self.last_tier_change_at,
             "history": list(self.history),
+            "track_fib": self.track_fib,
+            "fib": fib_payload,
         }
+
+
+def _build_price_sample(ts: float, pair: Dict[str, Any]) -> Optional[Dict[str, float]]:
+    """Extract a Fib-analyzer-shaped sample from a DexScreener pair.
+
+    DexScreener gives us 5-minute volume and 5-minute tx counts (buys/sells)
+    but not directly the USD split of buy vs sell volume. We approximate it
+    by weighting the 5m volume by the buy/sell tx ratio — noisy but
+    directionally correct, which is all the strict-mode confirmation needs.
+    """
+    try:
+        price = float(pair.get("priceUsd") or 0)
+    except (TypeError, ValueError):
+        price = 0.0
+    if price <= 0:
+        return None
+    vol_m5 = float(((pair.get("volume") or {}).get("m5")) or 0)
+    txns_m5 = (pair.get("txns") or {}).get("m5") or {}
+    try:
+        buys = float(txns_m5.get("buys") or 0)
+        sells = float(txns_m5.get("sells") or 0)
+    except (TypeError, ValueError):
+        buys = sells = 0.0
+    total = buys + sells
+    if total > 0 and vol_m5 > 0:
+        buy_share = buys / total
+        buy_vol = vol_m5 * buy_share
+        sell_vol = vol_m5 * (1.0 - buy_share)
+    else:
+        # Fall back to splitting evenly if we have volume but no tx data.
+        buy_vol = sell_vol = vol_m5 / 2.0 if vol_m5 > 0 else 0.0
+    return {
+        "ts": ts,
+        "price": price,
+        "buy_vol_usd": buy_vol,
+        "sell_vol_usd": sell_vol,
+    }
 
 
 def _extract_reserve(pair: Dict[str, Any], side: str) -> Optional[float]:
@@ -380,15 +460,23 @@ class WatchlistRegistry:
         async with self._lock:
             return mint in self._tokens
 
-    async def add(self, mint: str) -> Dict[str, Any]:
+    async def add(self, mint: str, track_fib: bool = False) -> Dict[str, Any]:
         """Add a mint to the watchlist. Resolves the deepest Solana pair from
         DexScreener and uses its current liquidity as the baseline.
+        If `track_fib` is True, also runs the Fibonacci entry-signal module
+        on every tick (opt-in per token to keep noise low).
         Raises ValueError if no valid pair exists.
         """
         await self.load_from_disk()
         async with self._lock:
             if mint in self._tokens:
-                return self._tokens[mint].to_api()
+                # If it's already on the list, just toggle the Fib flag if
+                # asked. Don't reset baseline / peak.
+                tok = self._tokens[mint]
+                if track_fib and not tok.track_fib:
+                    tok.track_fib = True
+                    await self._save_to_disk_unlocked()
+                return tok.to_api()
 
         pair = await _fetch_best_solana_pair(mint)
         if not pair:
@@ -400,13 +488,33 @@ class WatchlistRegistry:
             # Re-check under lock to avoid races.
             if mint in self._tokens:
                 return self._tokens[mint].to_api()
-            tok = WatchedToken(mint, pair)
+            tok = WatchedToken(mint, pair, track_fib=track_fib)
             self._tokens[mint] = tok
             await self._save_to_disk_unlocked()
             log.info(
-                "watchlist add: mint=%s symbol=%s baseline=$%.0f",
-                mint, tok.symbol, tok.baseline_liq,
+                "watchlist add: mint=%s symbol=%s baseline=$%.0f track_fib=%s",
+                mint, tok.symbol, tok.baseline_liq, tok.track_fib,
             )
+            return tok.to_api()
+
+    async def set_track_fib(self, mint: str, value: bool) -> Optional[Dict[str, Any]]:
+        """Toggle Fib tracking on an existing watched token. Returns the
+        updated API payload, or None if the mint isn't on the watchlist.
+        """
+        await self.load_from_disk()
+        async with self._lock:
+            tok = self._tokens.get(mint)
+            if not tok:
+                return None
+            if tok.track_fib == bool(value):
+                return tok.to_api()
+            tok.track_fib = bool(value)
+            if not tok.track_fib:
+                # Reset Fib state when turning off so it doesn't linger.
+                tok.fib_state = None
+                tok.last_entry_signal_ts = None
+            await self._save_to_disk_unlocked()
+            log.info("watchlist track_fib: mint=%s -> %s", mint, tok.track_fib)
             return tok.to_api()
 
     async def remove(self, mint: str) -> bool:
@@ -459,6 +567,12 @@ class WatchlistRegistry:
             tok.prev_token_reserve = tok.current_token_reserve
             tok.current_token_reserve = new_tok
 
+            # Append a fresh price/volume sample so the Fib analyzer has
+            # rolling data even if `track_fib` is toggled on later.
+            sample = _build_price_sample(now, pair)
+            if sample:
+                tok.price_history.append(sample)
+
             # One-sided drain math.
             sol_drop_pct = token_drop_pct = None
             if tok.prev_sol_reserve and tok.prev_sol_reserve > 0 and new_sol is not None:
@@ -484,6 +598,26 @@ class WatchlistRegistry:
                 tok.last_bleed_at = now
 
             tok.history.append({"ts": now, "liq": new_liq})
+
+            # Fibonacci entry-signal pass — opt-in per token.
+            if tok.track_fib and tok.price_history:
+                try:
+                    new_fib = fib_analyzer.analyze(
+                        list(tok.price_history),
+                        previous_state=tok.fib_state,
+                    )
+                    new_fib = fib_analyzer.carry_forward(new_fib, tok.fib_state)
+                    if new_fib.get("signal") == "entry":
+                        tok.last_entry_signal_ts = now
+                        log.info(
+                            "fib entry signal: mint=%s symbol=%s reason=%s",
+                            tok.mint, tok.symbol, new_fib.get("reason"),
+                        )
+                    tok.fib_state = new_fib
+                except Exception as exc:
+                    log.warning(
+                        "fib analyzer failed for %s: %s", tok.mint, exc
+                    )
 
     async def _cleanup(self) -> None:
         """Drop tokens past their retention rules."""

@@ -32,8 +32,18 @@ export async function fetchWatchlist() {
   return data; // { tokens: [...], count }
 }
 
-export async function addToWatchlist(mintAddress) {
-  const { data } = await api.post("/watchlist", { mint_address: mintAddress });
+export async function addToWatchlist(mintAddress, trackFib = false) {
+  const { data } = await api.post("/watchlist", {
+    mint_address: mintAddress,
+    track_fib: trackFib,
+  });
+  return data; // { token: {...} }
+}
+
+export async function patchWatchlist(mintAddress, trackFib) {
+  const { data } = await api.patch(`/watchlist/${mintAddress}`, {
+    track_fib: trackFib,
+  });
   return data; // { token: {...} }
 }
 

@@ -3,6 +3,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import {
   Droplet, Activity, Skull, AlertTriangle, Eye,
   Plus, Trash2, BellRing, BellOff, ExternalLink, Loader2,
+  Target, TrendingUp, XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Card, CardContent } from "./ui/card";
@@ -13,6 +14,7 @@ import {
   fetchWatchlist,
   addToWatchlist,
   removeFromWatchlist,
+  patchWatchlist,
 } from "../lib/api";
 
 // Poll the backend every 15s while the tab is visible. The backend itself
@@ -78,6 +80,13 @@ function fmtPct(n) {
   return `${sign}${n.toFixed(1)}%`;
 }
 
+function fmtPrice(p) {
+  if (p == null || isNaN(p)) return "—";
+  if (p >= 1) return `$${p.toFixed(4)}`;
+  if (p >= 0.001) return `$${p.toFixed(6)}`;
+  return `$${p.toExponential(2)}`;
+}
+
 function fmtAge(seconds) {
   if (seconds == null || isNaN(seconds)) return "—";
   if (seconds < 60) return `${Math.floor(seconds)}s`;
@@ -140,7 +149,153 @@ function Sparkline({ history, tier }) {
   );
 }
 
-function WatchlistRow({ token, onRemove }) {
+// ---------------------------------------------------------------------------
+// Fibonacci entry-signal helpers
+// ---------------------------------------------------------------------------
+
+const FIB_SIGNAL_META = {
+  entry: {
+    label: "ENTRY",
+    icon: Target,
+    badge: "🎯",
+    cls: "bg-[hsl(var(--success)/0.15)] text-[hsl(var(--success))] border-[hsl(var(--success)/0.5)] animate-pulse",
+    rank: 100,
+  },
+  watching_zone: {
+    label: "In zone",
+    icon: Eye,
+    badge: "👀",
+    cls: "bg-[hsl(var(--warning)/0.12)] text-[hsl(var(--warning))] border-[hsl(var(--warning)/0.4)]",
+    rank: 50,
+  },
+  invalidated: {
+    label: "Invalidated",
+    icon: XCircle,
+    badge: "💀",
+    cls: "bg-[hsl(var(--muted)/0.15)] text-[hsl(var(--muted))] border-[hsl(var(--border))]",
+    rank: 10,
+  },
+  none: {
+    label: "Tracking",
+    icon: TrendingUp,
+    badge: "📈",
+    cls: "bg-[hsl(var(--bg-elev-3))] text-[hsl(var(--muted))] border-[hsl(var(--border))]",
+    rank: 1,
+  },
+};
+
+function fibSignalMeta(signal) {
+  return FIB_SIGNAL_META[signal] || FIB_SIGNAL_META.none;
+}
+
+/**
+ * Vertical Fib ladder. Renders swing-high at top, swing-low at bottom, with
+ * 38.2 / 50 / 61.8 / 78.6 horizontal lines and a price dot at the latest
+ * sample's position.
+ */
+function FibLadder({ fib }) {
+  if (!fib || !fib.swing_low || !fib.swing_high) {
+    return (
+      <div className="h-16 text-[10px] text-[hsl(var(--muted))] flex items-center justify-center">
+        gathering swing…
+      </div>
+    );
+  }
+  const low = fib.swing_low;
+  const high = fib.swing_high;
+  const range = Math.max(high - low, 1e-12);
+  const samples = Array.isArray(fib.samples) ? fib.samples : [];
+  const latest = samples.length > 0 ? samples[samples.length - 1] : null;
+  const price = latest && typeof latest.price === "number" ? latest.price : null;
+
+  const H = 64;
+  const W = 90;
+  // y=0 is top (high). We invert: high at top, low at bottom.
+  const yFor = (val) => {
+    const pct = (high - val) / range; // 0 at top (high), 1 at bottom (low)
+    return Math.max(0, Math.min(H, pct * H));
+  };
+
+  const levels = fib.levels || {};
+  const levelKeys = ["382", "500", "618", "786"];
+  const levelLabels = { "382": "38.2", "500": "50", "618": "61.8", "786": "78.6" };
+  const zoneTop = levels["500"];
+  const zoneBot = levels["618"];
+
+  return (
+    <svg width={W} height={H} className="block" aria-label="Fib ladder">
+      {/* Zone band 50–61.8 */}
+      {zoneTop != null && zoneBot != null ? (
+        <rect
+          x="0"
+          y={yFor(zoneTop)}
+          width={W}
+          height={Math.max(1, yFor(zoneBot) - yFor(zoneTop))}
+          fill="hsl(var(--warning) / 0.12)"
+        />
+      ) : null}
+      {/* Top (high) and bottom (low) bounds */}
+      <line x1="0" y1="0.5" x2={W} y2="0.5" stroke="hsl(var(--success) / 0.5)" strokeWidth="1" />
+      <line x1="0" y1={H - 0.5} x2={W} y2={H - 0.5} stroke="hsl(var(--danger) / 0.5)" strokeWidth="1" />
+      {/* Fib levels */}
+      {levelKeys.map((k) => {
+        const v = levels[k];
+        if (v == null) return null;
+        const y = yFor(v);
+        return (
+          <g key={k}>
+            <line
+              x1="0"
+              y1={y}
+              x2={W}
+              y2={y}
+              stroke="hsl(var(--border))"
+              strokeWidth="0.5"
+              strokeDasharray="2 2"
+            />
+            <text
+              x="2"
+              y={y - 1}
+              fontSize="7"
+              fill="hsl(var(--muted))"
+              fontFamily="monospace"
+            >
+              {levelLabels[k]}
+            </text>
+          </g>
+        );
+      })}
+      {/* Current price dot */}
+      {price != null ? (
+        <circle
+          cx={W - 6}
+          cy={yFor(price)}
+          r="3"
+          fill="hsl(var(--accent, var(--success)))"
+          stroke="hsl(var(--bg-elev-2))"
+          strokeWidth="1"
+        />
+      ) : null}
+    </svg>
+  );
+}
+
+function FibSignalBadge({ fib }) {
+  if (!fib) return null;
+  const meta = fibSignalMeta(fib.signal);
+  const Icon = meta.icon;
+  return (
+    <span
+      className={`inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border ${meta.cls}`}
+      title={fib.reason || ""}
+    >
+      <Icon size={10} />
+      {meta.label}
+    </span>
+  );
+}
+
+function WatchlistRow({ token, onRemove, onToggleFib }) {
   const meta = tierMeta(token.tier);
   const TierIcon = meta.icon;
   const liq = token.liquidity || {};
@@ -201,42 +356,80 @@ function WatchlistRow({ token, onRemove }) {
         </div>
       </div>
 
-      {/* Sparkline */}
-      <div className="col-span-8 sm:col-span-2">
-        <Sparkline history={token.history} tier={token.tier} />
-        <div className="text-[10px] text-[hsl(var(--muted))] mt-0.5">
-          age {fmtAge(token.age_seconds)}
+      {/* Sparkline + Fib ladder side-by-side */}
+      <div className="col-span-8 sm:col-span-2 flex items-start gap-1">
+        <div>
+          <Sparkline history={token.history} tier={token.tier} />
+          <div className="text-[10px] text-[hsl(var(--muted))] mt-0.5">
+            age {fmtAge(token.age_seconds)}
+          </div>
         </div>
+        {token.track_fib ? (
+          <div className="shrink-0">
+            <FibLadder fib={token.fib} />
+          </div>
+        ) : null}
       </div>
 
       {/* Actions */}
-      <div className="col-span-4 sm:col-span-2 flex items-center justify-end gap-1.5">
-        <a
-          href={dexUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex items-center justify-center h-7 w-7 rounded-md border border-[hsl(var(--border))] hover:bg-[hsl(var(--bg-elev-3))]"
-          title="Open on DexScreener"
-          aria-label="Open on DexScreener"
-        >
-          <ExternalLink size={13} />
-        </a>
-        <button
-          type="button"
-          onClick={() => onRemove(token.mint)}
-          className="inline-flex items-center justify-center h-7 w-7 rounded-md border border-[hsl(var(--border))] hover:bg-[hsl(var(--danger)/0.1)] hover:text-[hsl(var(--danger))] hover:border-[hsl(var(--danger)/0.4)]"
-          title="Stop watching"
-          aria-label="Stop watching"
-          data-testid={`watchlist-remove-${token.mint}`}
-        >
-          <Trash2 size={13} />
-        </button>
+      <div className="col-span-4 sm:col-span-2 flex flex-col items-end gap-1.5">
+        <div className="flex items-center gap-1.5">
+          <a
+            href={dexUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center justify-center h-7 w-7 rounded-md border border-[hsl(var(--border))] hover:bg-[hsl(var(--bg-elev-3))]"
+            title="Open on DexScreener"
+            aria-label="Open on DexScreener"
+          >
+            <ExternalLink size={13} />
+          </a>
+          <button
+            type="button"
+            onClick={() => onToggleFib(token.mint, !token.track_fib)}
+            className={`inline-flex items-center justify-center h-7 w-7 rounded-md border ${
+              token.track_fib
+                ? "border-[hsl(var(--success)/0.5)] text-[hsl(var(--success))] bg-[hsl(var(--success)/0.08)]"
+                : "border-[hsl(var(--border))] hover:bg-[hsl(var(--bg-elev-3))]"
+            }`}
+            title={token.track_fib ? "Stop tracking Fib entry signals" : "Track Fib entry signals"}
+            aria-label="Toggle Fib tracking"
+            data-testid={`watchlist-fib-toggle-${token.mint}`}
+          >
+            <Target size={13} />
+          </button>
+          <button
+            type="button"
+            onClick={() => onRemove(token.mint)}
+            className="inline-flex items-center justify-center h-7 w-7 rounded-md border border-[hsl(var(--border))] hover:bg-[hsl(var(--danger)/0.1)] hover:text-[hsl(var(--danger))] hover:border-[hsl(var(--danger)/0.4)]"
+            title="Stop watching"
+            aria-label="Stop watching"
+            data-testid={`watchlist-remove-${token.mint}`}
+          >
+            <Trash2 size={13} />
+          </button>
+        </div>
+        {token.track_fib && token.fib ? (
+          <FibSignalBadge fib={token.fib} />
+        ) : null}
       </div>
 
       {/* Reason (full width) */}
       {token.reason ? (
         <div className="col-span-12 text-[11px] text-[hsl(var(--muted))] -mt-1">
           {token.reason}
+        </div>
+      ) : null}
+
+      {/* Fib reason / metrics (full width) — only when tracking + has state */}
+      {token.track_fib && token.fib && token.fib.reason ? (
+        <div className="col-span-12 text-[11px] text-[hsl(var(--muted))] -mt-1">
+          <span className="font-mono">Fib:</span> {token.fib.reason}
+          {token.fib.swing_low != null && token.fib.swing_high != null ? (
+            <span className="ml-2 font-mono">
+              · swing {fmtPrice(token.fib.swing_low)} → {fmtPrice(token.fib.swing_high)}
+            </span>
+          ) : null}
         </div>
       ) : null}
     </motion.div>
@@ -311,11 +504,48 @@ function maybeNotify(token, prevTier, firedKeysRef) {
   }
 }
 
+/**
+ * Fire a browser notification on Fibonacci ENTRY transitions.
+ * Deduped via `last_entry_signal_ts` so each entry within a swing cycle
+ * notifies exactly once.
+ */
+function maybeNotifyFibEntry(token, firedFibRef) {
+  if (typeof window === "undefined" || !("Notification" in window)) return;
+  if (Notification.permission !== "granted") return;
+  if (!token.track_fib) return;
+  const fib = token.fib;
+  if (!fib || fib.signal !== "entry") return;
+  const ts = fib.last_entry_signal_ts;
+  if (!ts) return;
+  const key = `${token.mint}:${Math.floor(ts * 1000)}`;
+  if (firedFibRef.current.has(key)) return;
+  firedFibRef.current.add(key);
+
+  const title = `🎯 ${token.symbol || shortMint(token.mint)} — Fib ENTRY`;
+  const body =
+    fib.reason ||
+    `Pullback held the 50–61.8 zone with declining sell pressure.`;
+  try {
+    const n = new Notification(title, {
+      body,
+      tag: `fib-entry:${token.mint}:${ts}`,
+      renotify: true,
+    });
+    n.onclick = () => {
+      window.focus();
+      n.close();
+    };
+  } catch {
+    // Silent ignore on notification API failures.
+  }
+}
+
 export function LiquidityBleedDashboard() {
   const [tokens, setTokens] = React.useState([]);
   const [loading, setLoading] = React.useState(false);
   const [adding, setAdding] = React.useState(false);
   const [mintInput, setMintInput] = React.useState("");
+  const [trackFibInput, setTrackFibInput] = React.useState(false);
   const [notifPermission, setNotifPermission] = React.useState(
     typeof window !== "undefined" && "Notification" in window
       ? Notification.permission
@@ -323,6 +553,7 @@ export function LiquidityBleedDashboard() {
   );
   const prevTiersRef = React.useRef(new Map()); // mint -> last tier seen
   const firedKeysRef = React.useRef(new Set());
+  const firedFibRef = React.useRef(new Set()); // dedupe Fib entry notifs
   const visibleRef = React.useRef(true);
 
   // Track tab visibility so we only poll when the user can actually see it.
@@ -339,10 +570,11 @@ export function LiquidityBleedDashboard() {
     try {
       const data = await fetchWatchlist();
       const list = Array.isArray(data?.tokens) ? data.tokens : [];
-      // Detect tier transitions for browser notifications.
+      // Detect tier transitions + Fib entry signals for browser notifications.
       for (const tok of list) {
         const prev = prevTiersRef.current.get(tok.mint);
         maybeNotify(tok, prev, firedKeysRef);
+        maybeNotifyFibEntry(tok, firedFibRef);
         prevTiersRef.current.set(tok.mint, tok.tier);
       }
       // Drop tracking for tokens that were removed.
@@ -350,9 +582,12 @@ export function LiquidityBleedDashboard() {
       for (const mint of Array.from(prevTiersRef.current.keys())) {
         if (!stillPresent.has(mint)) prevTiersRef.current.delete(mint);
       }
-      // Sort by tier severity desc, then by drawdown desc so the worst
-      // offenders bubble to the top.
+      // Sort: live Fib entry signals first, then tier severity desc, then
+      // drawdown desc.
       list.sort((a, b) => {
+        const fa = fibSignalMeta(a.fib?.signal).rank * (a.track_fib ? 1 : 0);
+        const fb = fibSignalMeta(b.fib?.signal).rank * (b.track_fib ? 1 : 0);
+        if (fb !== fa) return fb - fa;
         const sa = tierMeta(a.tier).rank;
         const sb = tierMeta(b.tier).rank;
         if (sb !== sa) return sb - sa;
@@ -396,11 +631,14 @@ export function LiquidityBleedDashboard() {
     }
     setAdding(true);
     try {
-      const { token } = await addToWatchlist(mint);
+      const { token } = await addToWatchlist(mint, trackFibInput);
       toast.success(`Watching ${token?.symbol || shortMint(mint)}`, {
-        description: `Baseline ${fmtUsd(token?.liquidity?.baseline_usd)} liquidity captured.`,
+        description: `Baseline ${fmtUsd(token?.liquidity?.baseline_usd)} liquidity captured${
+          trackFibInput ? " · Fib entry signals on" : ""
+        }.`,
       });
       setMintInput("");
+      setTrackFibInput(false);
       await refresh();
     } catch (err) {
       const msg =
@@ -421,6 +659,23 @@ export function LiquidityBleedDashboard() {
       await refresh();
     } catch (err) {
       toast.error("Remove failed", {
+        description: String(err?.response?.data?.detail || err?.message || ""),
+      });
+    }
+  };
+
+  const handleToggleFib = async (mint, nextValue) => {
+    try {
+      await patchWatchlist(mint, nextValue);
+      toast.success(
+        nextValue ? "Fib entry signals on" : "Fib entry signals off",
+        nextValue
+          ? { description: "Browser alerts on entry transitions." }
+          : undefined
+      );
+      await refresh();
+    } catch (err) {
+      toast.error("Toggle failed", {
         description: String(err?.response?.data?.detail || err?.message || ""),
       });
     }
@@ -509,29 +764,46 @@ export function LiquidityBleedDashboard() {
       <CardContent className="p-0">
         <form
           onSubmit={handleAdd}
-          className="flex flex-col sm:flex-row gap-2 mb-4"
+          className="flex flex-col gap-2 mb-4"
         >
-          <Input
-            value={mintInput}
-            onChange={(e) => setMintInput(e.target.value)}
-            placeholder="Paste a Solana mint address to watch…"
-            className="font-mono text-xs"
-            data-testid="watchlist-mint-input"
-            disabled={adding}
-          />
-          <Button
-            type="submit"
-            disabled={adding || !mintInput.trim()}
-            className="gap-1.5"
-            data-testid="watchlist-add-button"
-          >
-            {adding ? (
-              <Loader2 size={13} className="animate-spin" />
-            ) : (
-              <Plus size={13} />
-            )}
-            Watch
-          </Button>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <Input
+              value={mintInput}
+              onChange={(e) => setMintInput(e.target.value)}
+              placeholder="Paste a Solana mint address to watch…"
+              className="font-mono text-xs"
+              data-testid="watchlist-mint-input"
+              disabled={adding}
+            />
+            <Button
+              type="submit"
+              disabled={adding || !mintInput.trim()}
+              className="gap-1.5"
+              data-testid="watchlist-add-button"
+            >
+              {adding ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <Plus size={13} />
+              )}
+              Watch
+            </Button>
+          </div>
+          <label className="inline-flex items-center gap-2 text-[11px] text-[hsl(var(--muted))] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={trackFibInput}
+              onChange={(e) => setTrackFibInput(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-[hsl(var(--border))] accent-[hsl(var(--success))]"
+              data-testid="watchlist-track-fib-checkbox"
+              disabled={adding}
+            />
+            <Target size={11} className="text-[hsl(var(--success))]" />
+            <span>
+              Also track entry signals via Fibonacci retracement (browser alert
+              on entry, no Telegram)
+            </span>
+          </label>
         </form>
 
         {loading && tokens.length === 0 ? (
@@ -551,6 +823,7 @@ export function LiquidityBleedDashboard() {
                   key={t.mint}
                   token={t}
                   onRemove={handleRemove}
+                  onToggleFib={handleToggleFib}
                 />
               ))}
             </AnimatePresence>
