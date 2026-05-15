@@ -2,7 +2,9 @@
 
 Endpoints:
   GET  /api/health
-  POST /api/scan { mint_address: str } -> full risk report
+  POST /api/scan { mint_address: str }               -> full risk report
+  POST /api/scan/bundles { mint_address: str }        -> scan + BRI bundle analysis
+  GET  /api/bundles/{mint}                            -> BRI-only report (fast path)
 """
 from __future__ import annotations
 
@@ -21,12 +23,13 @@ from pydantic import BaseModel, Field
 load_dotenv()  # load /app/backend/.env
 
 from services.scanner import scan_mint  # noqa: E402
+from services.bundle_detector import analyze_bundles  # noqa: E402
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("rugscan")
 
-app = FastAPI(title="Solana Token Risk Scanner API", version="1.0.0")
+app = FastAPI(title="Solana Token Risk Scanner API", version="2.0.0")
 
 origins_env = os.environ.get("CORS_ORIGINS", "*")
 allow_origins = ["*"] if origins_env.strip() == "*" else [
@@ -41,7 +44,9 @@ app.add_middleware(
 )
 
 CACHE_TTL = int(os.environ.get("CACHE_TTL_SECONDS", "60"))
+BUNDLE_CACHE_TTL = int(os.environ.get("BUNDLE_CACHE_TTL_SECONDS", "120"))
 _cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
+_bundle_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
 
 _BASE58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 
@@ -58,19 +63,19 @@ def _validate_mint(mint: str) -> str:
     return mint
 
 
-def _cache_get(key: str) -> Optional[Dict[str, Any]]:
-    item = _cache.get(key)
+def _cache_get(store: Dict, key: str, ttl: int) -> Optional[Dict[str, Any]]:
+    item = store.get(key)
     if not item:
         return None
     ts, value = item
-    if time.time() - ts > CACHE_TTL:
-        _cache.pop(key, None)
+    if time.time() - ts > ttl:
+        store.pop(key, None)
         return None
     return value
 
 
-def _cache_set(key: str, value: Dict[str, Any]) -> None:
-    _cache[key] = (time.time(), value)
+def _cache_set(store: Dict, key: str, value: Dict[str, Any]) -> None:
+    store[key] = (time.time(), value)
 
 
 @app.get("/api/health")
@@ -78,15 +83,19 @@ def health() -> Dict[str, Any]:
     return {
         "status": "ok",
         "service": "rugscan",
+        "version": "2.0.0",
         "rpc_configured": bool(os.environ.get("SOLANA_RPC_URL")),
+        "helius_configured": bool(os.environ.get("HELIUS_API_KEY")),
         "cache_size": len(_cache),
+        "bundle_cache_size": len(_bundle_cache),
     }
 
 
 @app.post("/api/scan")
 def scan(req: ScanRequest) -> Dict[str, Any]:
+    """Standard scan — no bundle analysis (fast)."""
     mint = _validate_mint(req.mint_address)
-    cached = _cache_get(mint)
+    cached = _cache_get(_cache, mint, CACHE_TTL)
     if cached:
         out = dict(cached)
         out["cached"] = True
@@ -94,20 +103,81 @@ def scan(req: ScanRequest) -> Dict[str, Any]:
     log.info("scan request mint=%s", mint)
     t0 = time.time()
     try:
-        report = scan_mint(mint)
-    except Exception as exc:  # noqa: BLE001
+        report = scan_mint(mint, include_bundles=False)
+    except Exception as exc:
         log.exception("scan_mint failed for %s: %s", mint, exc)
         raise HTTPException(status_code=500, detail=f"Scan failed: {exc}")
     report["elapsed_ms"] = int((time.time() - t0) * 1000)
     report["cached"] = False
-    _cache_set(mint, report)
+    _cache_set(_cache, mint, report)
     return report
 
 
 @app.get("/api/scan/{mint}")
 def scan_get(mint: str) -> Dict[str, Any]:
-    """Convenience GET wrapper for share-link auto-scan."""
+    """Convenience GET wrapper for share-link auto-scan (no bundles)."""
     return scan(ScanRequest(mint_address=mint))
+
+
+@app.post("/api/scan/bundles")
+def scan_with_bundles(req: ScanRequest) -> Dict[str, Any]:
+    """Full scan including BRI bundle/cluster analysis (slower ~10-30s)."""
+    mint = _validate_mint(req.mint_address)
+    cache_key = f"full:{mint}"
+    cached = _cache_get(_cache, cache_key, BUNDLE_CACHE_TTL)
+    if cached:
+        out = dict(cached)
+        out["cached"] = True
+        return out
+    log.info("scan+bundles request mint=%s", mint)
+    t0 = time.time()
+    try:
+        report = scan_mint(mint, include_bundles=True)
+    except Exception as exc:
+        log.exception("scan_mint(bundles) failed for %s: %s", mint, exc)
+        raise HTTPException(status_code=500, detail=f"Scan failed: {exc}")
+    report["elapsed_ms"] = int((time.time() - t0) * 1000)
+    report["cached"] = False
+    _cache_set(_cache, cache_key, report)
+    return report
+
+
+@app.get("/api/bundles/{mint}")
+def bundles_only(mint: str) -> Dict[str, Any]:
+    """
+    Fast-path BRI-only endpoint.
+    Runs a standard scan to get holders, then runs bundle analysis.
+    Response mirrors trench.bot's cluster output structure.
+    """
+    mint = _validate_mint(mint)
+    cached = _cache_get(_bundle_cache, mint, BUNDLE_CACHE_TTL)
+    if cached:
+        out = dict(cached)
+        out["cached"] = True
+        return out
+    log.info("bundles-only request mint=%s", mint)
+    t0 = time.time()
+    try:
+        # Get holders via standard scan (cached if recent)
+        base = _cache_get(_cache, mint, CACHE_TTL)
+        if not base:
+            base = scan_mint(mint, include_bundles=False)
+            _cache_set(_cache, mint, base)
+        holders = base.get("holders") or []
+        mi = base.get("mint_info") or {}
+        token_supply = float(mi.get("supply") or 0)
+        bri_report = analyze_bundles(holders, token_supply)
+    except Exception as exc:
+        log.exception("bundles_only failed for %s: %s", mint, exc)
+        raise HTTPException(status_code=500, detail=f"Bundle analysis failed: {exc}")
+    out = {
+        "mint": mint,
+        "elapsed_ms": int((time.time() - t0) * 1000),
+        "cached": False,
+        **bri_report,
+    }
+    _cache_set(_bundle_cache, mint, out)
+    return out
 
 
 if __name__ == "__main__":

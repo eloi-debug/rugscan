@@ -643,6 +643,30 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
                 "deployer_rep", "Deployer Reputation", "pass",
                 f"No suspicious deployer pattern (devMints={dev_mints}, recent={init_hits}).",
                 5))
+
+    # BRI bundle risk factor — deduct from score if high coordination detected
+    bundle_report = report.get("bundles") or {}
+    avg_bri = bundle_report.get("avg_bri", 0) or 0
+    high_clusters = bundle_report.get("high_clusters", 0) or 0
+    risky_supply = bundle_report.get("risky_supply_pct", 0) or 0
+    if bundle_report.get("status") not in (None, "INSUFFICIENT_DATA"):
+        if avg_bri >= 70 or (high_clusters >= 3 and risky_supply >= 10):
+            bri_status = "fail"
+            bri_detail = (f"High coordination: {high_clusters} risky clusters, "
+                          f"avg BRI {avg_bri}%, {risky_supply}% risky supply.")
+            bri_weight = 15
+        elif avg_bri >= 40 or high_clusters >= 1:
+            bri_status = "warn"
+            bri_detail = (f"Moderate coordination: {high_clusters} risky clusters, "
+                          f"avg BRI {avg_bri}%, {risky_supply}% risky supply.")
+            bri_weight = 10
+        else:
+            bri_status = "pass"
+            bri_detail = f"Low coordination risk: avg BRI {avg_bri}%, {risky_supply}% risky supply."
+            bri_weight = 10
+        checks.append(RiskCheck("bundle_coordination", "Bundle / Coordination Risk",
+                                bri_status, bri_detail, bri_weight))
+
     earned = 0
     max_score = 0
     for c in checks:
@@ -665,7 +689,7 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
-def scan_mint(mint: str) -> Dict[str, Any]:
+def scan_mint(mint: str, include_bundles: bool = False) -> Dict[str, Any]:
     warnings: List[str] = []
     out: Dict[str, Any] = {"mint": mint, "warnings": warnings}
     with httpx.Client() as client:
@@ -744,5 +768,18 @@ def scan_mint(mint: str) -> Dict[str, Any]:
         except Exception as e:
             log.warning("lp_burn analysis failed: %s", e)
         out["lp_burn"] = lp_burn
+
+        # Bundle / BRI analysis (opt-in via include_bundles=True or always via /api/bundles)
+        out["bundles"] = None
+        if include_bundles:
+            try:
+                from services.bundle_detector import analyze_bundles
+                mi = out.get("mint_info") or {}
+                token_supply = float(mi.get("supply") or 0)
+                out["bundles"] = analyze_bundles(holders_out, token_supply)
+            except Exception as e:
+                warnings.append(f"bundles: {e}")
+                out["bundles"] = None
+
         out["risk"] = compute_risk(out)
         return out
