@@ -644,6 +644,22 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
                 f"No suspicious deployer pattern (devMints={dev_mints}, recent={init_hits}).",
                 5))
 
+    # Honeypot check (Jupiter quote simulation + heuristics).
+    honeypot = report.get("honeypot") or {}
+    if honeypot:
+        try:
+            from services.honeypot import honeypot_check_payload
+            hp_payload = honeypot_check_payload(honeypot)
+            # Conservative weight: fail = 20 (between liquidity 15 and mint_auth 20),
+            # warn = 10, pass/unknown = 5 so honest tokens still earn a little.
+            hp_status = hp_payload["status"]
+            hp_weight = 20 if hp_status == "fail" else 10 if hp_status == "warn" else 5
+            checks.append(RiskCheck(
+                "honeypot", "Honeypot Check", hp_status,
+                hp_payload["detail"], hp_weight))
+        except Exception as e:
+            log.warning("honeypot check payload failed: %s", e)
+
     # BRI bundle risk factor — deduct from score if high coordination detected
     bundle_report = report.get("bundles") or {}
     avg_bri = bundle_report.get("avg_bri", 0) or 0
@@ -768,6 +784,16 @@ def scan_mint(mint: str, include_bundles: bool = False) -> Dict[str, Any]:
         except Exception as e:
             log.warning("lp_burn analysis failed: %s", e)
         out["lp_burn"] = lp_burn
+
+        # Honeypot detection via Jupiter quote simulation (free, no key).
+        # Runs against the same `out` snapshot so freeze/concentration
+        # heuristics see fresh data.
+        try:
+            from services.honeypot import analyze_honeypot
+            out["honeypot"] = analyze_honeypot(mint, out)
+        except Exception as e:
+            warnings.append(f"honeypot: {e}")
+            out["honeypot"] = None
 
         # Bundle / BRI analysis (opt-in via include_bundles=True or always via /api/bundles)
         out["bundles"] = None
