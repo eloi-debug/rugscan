@@ -22,3 +22,22 @@ export async function health() {
   const { data } = await api.get("/health");
   return data;
 }
+
+// ---------------------------------------------------------------------------
+// Liquidity Bleed Monitor
+// ---------------------------------------------------------------------------
+
+export async function fetchWatchlist() {
+  const { data } = await api.get("/watchlist");
+  return data; // { tokens: [...], count }
+}
+
+export async function addToWatchlist(mintAddress) {
+  const { data } = await api.post("/watchlist", { mint_address: mintAddress });
+  return data; // { token: {...} }
+}
+
+export async function removeFromWatchlist(mintAddress) {
+  const { data } = await api.delete(`/watchlist/${mintAddress}`);
+  return data; // { ok: true, mint }
+}
