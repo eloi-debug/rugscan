@@ -17,6 +17,7 @@ import { DeployerCard } from "./components/DeployerCard";
 import { RecentScansDrawer } from "./components/RecentScansDrawer";
 import { ResultsSkeleton } from "./components/ResultsSkeleton";
 import { BundleAnalysisCard } from "./components/BundleAnalysisCard";
+import { HoneypotCard } from "./components/HoneypotCard";
 import { scanMint } from "./lib/api";
 import { loadRecent, saveRecent, clearRecent } from "./lib/recent";
 
@@ -259,6 +260,9 @@ export default function App() {
 
               <div className="lg:col-span-12">
                 <LiquidityPanel report={report} />
+              </div>
+              <div className="lg:col-span-12">
+                <HoneypotCard honeypot={report.honeypot} />
               </div>
               <div className="lg:col-span-12">
                 <BundleAnalysisCard mint={report.mint} />
