@@ -6,7 +6,8 @@ Endpoints:
   POST   /api/scan/bundles { mint_address: str }      -> scan + BRI bundle analysis
   GET    /api/bundles/{mint}                          -> BRI-only report (fast path)
   GET    /api/watchlist                               -> liquidity bleed monitor list
-  POST   /api/watchlist { mint_address: str }         -> add a mint to the watchlist
+  POST   /api/watchlist { mint_address, track_fib? }  -> add a mint to the watchlist
+  PATCH  /api/watchlist/{mint} { track_fib }          -> toggle Fib entry tracking
   DELETE /api/watchlist/{mint}                        -> remove a mint from the watchlist
 """
 from __future__ import annotations
@@ -60,6 +61,17 @@ _BASE58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 
 class ScanRequest(BaseModel):
     mint_address: str = Field(..., min_length=32, max_length=64)
+
+
+class WatchlistAddRequest(BaseModel):
+    mint_address: str = Field(..., min_length=32, max_length=64)
+    # Opt-in Fibonacci entry-signal tracking. Defaults to False to keep the
+    # watcher loop cheap and signal noise low.
+    track_fib: bool = Field(default=False)
+
+
+class WatchlistPatchRequest(BaseModel):
+    track_fib: bool
 
 
 def _validate_mint(mint: str) -> str:
@@ -209,18 +221,30 @@ async def watchlist_list() -> Dict[str, Any]:
 
 
 @app.post("/api/watchlist")
-async def watchlist_add(req: ScanRequest) -> Dict[str, Any]:
+async def watchlist_add(req: WatchlistAddRequest) -> Dict[str, Any]:
     """Add a mint to the watchlist. Resolves the deepest Solana pair from
-    DexScreener and uses its current liquidity as the baseline.
+    DexScreener and uses its current liquidity as the baseline. If
+    `track_fib` is true, also runs the Fibonacci entry-signal module on
+    every poll for this token.
     """
     mint = _validate_mint(req.mint_address)
     try:
-        token = await LIQUIDITY_REGISTRY.add(mint)
+        token = await LIQUIDITY_REGISTRY.add(mint, track_fib=req.track_fib)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
         log.exception("watchlist add failed for %s: %s", mint, exc)
         raise HTTPException(status_code=500, detail=f"Failed to add: {exc}")
+    return {"token": token}
+
+
+@app.patch("/api/watchlist/{mint}")
+async def watchlist_patch(mint: str, req: WatchlistPatchRequest) -> Dict[str, Any]:
+    """Toggle Fibonacci entry-signal tracking on an existing watched token."""
+    mint = _validate_mint(mint)
+    token = await LIQUIDITY_REGISTRY.set_track_fib(mint, req.track_fib)
+    if token is None:
+        raise HTTPException(status_code=404, detail="Mint not on watchlist.")
     return {"token": token}
 
 
