@@ -6,6 +6,14 @@ Strategy (cost-free, no API key required):
 3. Compute round-trip loss. If the sell route fails entirely, or loss is
    extreme, flag as honeypot. Moderate loss → suspicious. Otherwise safe.
 
+Fallback ladder for tokens that don't quote on the first try:
+- Retry with a smaller buy size (0.01 SOL after 0.1 SOL).
+- Retry filtering Jupiter to the specific DEX(es) DexScreener says the token
+  actually trades on, with onlyDirectRoutes=true.
+- If after all retries Jupiter still has no buy route BUT DexScreener shows a
+  real market (>= $1k liquidity OR >= $1k 24h volume), classify as
+  `unverified_but_tradeable` instead of plain `unknown`.
+
 We also fold in a couple of cheap on-chain heuristics that are already
 available on `report` (no extra RPC calls): freeze authority still set,
 and extreme single-wallet concentration.
@@ -28,8 +36,9 @@ JUPITER_QUOTE_URL = os.environ.get(
 # Native SOL mint (wrapped SOL).
 WSOL_MINT = "So11111111111111111111111111111111111111112"
 
-# Test buy size: 0.1 SOL in lamports.
+# Test buy sizes tried in order (lamports). 0.1 SOL → 0.01 SOL.
 DEFAULT_TEST_LAMPORTS = 100_000_000
+FALLBACK_TEST_LAMPORTS = 10_000_000
 
 # Allow generous slippage for the simulation so legit volatile tokens don't trip.
 QUOTE_SLIPPAGE_BPS = 1500  # 15%
@@ -38,22 +47,53 @@ QUOTE_SLIPPAGE_BPS = 1500  # 15%
 HONEYPOT_LOSS_THRESHOLD = 0.80   # >=80% round-trip loss → honeypot
 SUSPICIOUS_LOSS_THRESHOLD = 0.30  # 30-80% → suspicious
 
+# DexScreener thresholds for "real market" check.
+TRADEABLE_MIN_LIQUIDITY_USD = 1_000.0
+TRADEABLE_MIN_VOLUME_24H_USD = 1_000.0
+
+# DexScreener dexId → Jupiter `dexes=` label(s). Multiple labels per DEX
+# family are passed comma-separated so Jupiter considers every variant.
+DEX_LABEL_MAP: Dict[str, List[str]] = {
+    "raydium": ["Raydium", "Raydium CLMM", "Raydium CP"],
+    "orca": ["Whirlpool", "Orca V2", "Orca V1"],
+    "meteora": ["Meteora", "Meteora DLMM"],
+    "pumpfun": ["Pumpfun AMM", "Pumpfun Bonding Curve"],
+    "pump-fun": ["Pumpfun AMM", "Pumpfun Bonding Curve"],
+    "phoenix": ["Phoenix"],
+    "lifinity": ["Lifinity V2", "Lifinity V1"],
+    "saber": ["Saber", "Saber (Decimals)"],
+    "fluxbeam": ["FluxBeam"],
+    "aldrin": ["Aldrin", "Aldrin V2"],
+    "bonkswap": ["Bonkswap"],
+    "dexlab": ["Dexlab"],
+    "goosefx": ["GooseFX"],
+    "crema": ["Crema"],
+    "cropper": ["Cropper", "Cropper Legacy"],
+    "invariant": ["Invariant"],
+    "openbook": ["Openbook", "OpenBook V2"],
+}
+
 
 def _quote(
     client: httpx.Client,
     input_mint: str,
     output_mint: str,
     amount: int,
+    dexes: Optional[List[str]] = None,
+    only_direct_routes: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Fetch a Jupiter v6 quote. Returns None if no route or HTTP error."""
-    params = {
+    params: Dict[str, str] = {
         "inputMint": input_mint,
         "outputMint": output_mint,
         "amount": str(amount),
         "slippageBps": str(QUOTE_SLIPPAGE_BPS),
-        "onlyDirectRoutes": "false",
+        "onlyDirectRoutes": "true" if only_direct_routes else "false",
         "swapMode": "ExactIn",
     }
+    if dexes:
+        # Jupiter expects comma-separated labels in the `dexes` param.
+        params["dexes"] = ",".join(dexes)
     try:
         r = client.get(JUPITER_QUOTE_URL, params=params, timeout=10.0)
     except (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.HTTPError) as e:
@@ -74,6 +114,96 @@ def _quote(
     return data
 
 
+def _dex_labels_from_dexscreener(report: Dict[str, Any]) -> List[str]:
+    """Extract DEX labels Jupiter should try, based on where DexScreener says
+    the token actually trades. Returns at most ~6 labels, prioritized by
+    pair liquidity."""
+    dex = report.get("dexscreener") or {}
+    pairs = dex.get("pairs") or []
+    # Sort pairs by USD liquidity desc so we prioritize the deepest market.
+    ranked: List[Dict[str, Any]] = sorted(
+        pairs,
+        key=lambda p: float(((p or {}).get("liquidity") or {}).get("usd") or 0),
+        reverse=True,
+    )
+    labels: List[str] = []
+    seen: set = set()
+    for p in ranked:
+        dex_id = (p or {}).get("dexId")
+        if not dex_id:
+            continue
+        mapped = DEX_LABEL_MAP.get(dex_id.lower())
+        if not mapped:
+            continue
+        for lbl in mapped:
+            if lbl not in seen:
+                labels.append(lbl)
+                seen.add(lbl)
+        if len(labels) >= 6:
+            break
+    return labels
+
+
+def _dexscreener_says_tradeable(report: Dict[str, Any]) -> bool:
+    """Cheap heuristic: a real market exists on at least one Solana DEX."""
+    dex = report.get("dexscreener") or {}
+    try:
+        liq = float(dex.get("total_liquidity_usd") or 0)
+        vol = float(dex.get("total_volume_24h") or 0)
+    except (TypeError, ValueError):
+        liq = vol = 0.0
+    return liq >= TRADEABLE_MIN_LIQUIDITY_USD or vol >= TRADEABLE_MIN_VOLUME_24H_USD
+
+
+def _try_buy_with_fallbacks(
+    client: httpx.Client,
+    mint: str,
+    report: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Run the buy-quote ladder. Returns:
+      { buy, amount_used, strategy } if any attempt succeeded, else
+      { buy: None, attempts: [...] } describing what was tried.
+    """
+    attempts: List[Dict[str, Any]] = []
+    sizes = [DEFAULT_TEST_LAMPORTS, FALLBACK_TEST_LAMPORTS]
+    dex_labels = _dex_labels_from_dexscreener(report)
+
+    # 1) Default smart-routed buy at each size.
+    for size in sizes:
+        buy = _quote(client, WSOL_MINT, mint, size)
+        attempts.append({
+            "strategy": "smart",
+            "amount": size,
+            "ok": bool(buy),
+        })
+        if buy:
+            return {"buy": buy, "amount_used": size, "strategy": "smart"}
+
+    # 2) DexScreener-aware: restrict Jupiter to the DEX(es) DexScreener says
+    # the token trades on, direct routes only.
+    if dex_labels:
+        for size in sizes:
+            buy = _quote(
+                client, WSOL_MINT, mint, size,
+                dexes=dex_labels, only_direct_routes=True,
+            )
+            attempts.append({
+                "strategy": "dexscreener-direct",
+                "amount": size,
+                "dexes": dex_labels,
+                "ok": bool(buy),
+            })
+            if buy:
+                return {
+                    "buy": buy,
+                    "amount_used": size,
+                    "strategy": "dexscreener-direct",
+                    "dexes": dex_labels,
+                }
+
+    return {"buy": None, "attempts": attempts, "dex_labels_tried": dex_labels}
+
+
 def analyze_honeypot(
     mint: str,
     report: Dict[str, Any],
@@ -82,14 +212,17 @@ def analyze_honeypot(
     """Run honeypot analysis for `mint`.
 
     Returns a dict with:
-      verdict:               'safe' | 'suspicious' | 'honeypot' | 'unknown'
-      buy_out_amount:        token units received for `test_lamports` SOL (raw)
+      verdict:               'safe' | 'suspicious' | 'honeypot' |
+                             'unverified_but_tradeable' | 'unknown'
+      buy_out_amount:        token units received for the test buy (raw)
       sell_out_lamports:     SOL lamports received when selling those tokens back
       round_trip_loss_pct:   percentage lost over buy+sell (0-100)
       buy_price_impact_pct:  Jupiter-reported price impact on the buy side
       sell_price_impact_pct: Jupiter-reported price impact on the sell side
-      reasons:               list of human-readable reasons supporting the verdict
       can_sell:              bool — whether a sell route was found at all
+      test_sol:              the SOL amount actually used for the buy
+      strategy:              which retry strategy succeeded ('smart' | 'dexscreener-direct')
+      reasons:               human-readable reasons supporting the verdict
     """
     reasons: List[str] = []
     out: Dict[str, Any] = {
@@ -101,15 +234,40 @@ def analyze_honeypot(
         "sell_price_impact_pct": None,
         "can_sell": None,
         "test_sol": test_lamports / 1e9,
+        "strategy": None,
         "reasons": reasons,
     }
 
     with httpx.Client() as client:
-        buy = _quote(client, WSOL_MINT, mint, test_lamports)
+        ladder = _try_buy_with_fallbacks(client, mint, report)
+        buy = ladder["buy"]
+
         if not buy:
-            out["verdict"] = "unknown"
-            reasons.append("No Jupiter buy route — token may be too new or have no liquidity.")
+            # No buy route on any size or DEX filter.
+            if _dexscreener_says_tradeable(report):
+                out["verdict"] = "unverified_but_tradeable"
+                reasons.append(
+                    "Jupiter has no route, but DexScreener shows real liquidity "
+                    "and/or 24h volume — token trades on a DEX Jupiter doesn't "
+                    "route through (or is too new to be indexed)."
+                )
+            else:
+                out["verdict"] = "unknown"
+                reasons.append(
+                    "No Jupiter buy route at 0.1 SOL or 0.01 SOL, and DexScreener "
+                    "shows no significant market."
+                )
             return _augment_with_heuristics(out, report)
+
+        # We have a buy quote. Capture which strategy worked.
+        amount_used = int(ladder["amount_used"])
+        out["test_sol"] = amount_used / 1e9
+        out["strategy"] = ladder["strategy"]
+        if "dexes" in ladder:
+            reasons.append(
+                "Buy quote required DexScreener-aware retry on "
+                f"{', '.join(ladder['dexes'])}."
+            )
 
         try:
             buy_out = int(buy.get("outAmount") or 0)
@@ -126,11 +284,20 @@ def analyze_honeypot(
             reasons.append("Buy quote returned zero tokens.")
             return _augment_with_heuristics(out, report)
 
+        # Sell-back simulation. Try smart routing first; if that fails AND we
+        # used a DEX-filtered buy, retry the sell with the same DEX filter.
         sell = _quote(client, mint, WSOL_MINT, buy_out)
+        if not sell and ladder.get("dexes"):
+            sell = _quote(
+                client, mint, WSOL_MINT, buy_out,
+                dexes=ladder["dexes"], only_direct_routes=True,
+            )
         if not sell:
             out["can_sell"] = False
             out["verdict"] = "honeypot"
-            reasons.append("Jupiter found no sell route — tokens cannot be swapped back to SOL.")
+            reasons.append(
+                "Jupiter found no sell route — tokens cannot be swapped back to SOL."
+            )
             return _augment_with_heuristics(out, report)
 
         out["can_sell"] = True
@@ -149,7 +316,7 @@ def analyze_honeypot(
             reasons.append("Sell quote returned zero SOL — effective 100% loss.")
             return _augment_with_heuristics(out, report)
 
-        loss = 1.0 - (sell_out / test_lamports)
+        loss = 1.0 - (sell_out / amount_used)
         loss_pct = max(0.0, min(100.0, loss * 100.0))
         out["round_trip_loss_pct"] = round(loss_pct, 2)
 
@@ -246,8 +413,20 @@ def honeypot_check_payload(honeypot: Dict[str, Any]) -> Dict[str, Any]:
         )
         return {"status": "pass", "detail": detail}
 
+    if verdict == "unverified_but_tradeable":
+        return {
+            "status": "warn",
+            "detail": (
+                "Not yet quotable on Jupiter, but DexScreener shows a real "
+                "market — verify the sell side manually before trading."
+            ),
+        }
+
     # unknown
     return {
         "status": "unknown",
-        "detail": "Honeypot check inconclusive (no Jupiter quote available).",
+        "detail": (
+            "Honeypot check inconclusive — no Jupiter quote and no significant "
+            "DexScreener market yet."
+        ),
     }
