@@ -4,6 +4,7 @@ import {
   Droplet, Activity, Skull, AlertTriangle, Eye,
   Plus, Trash2, BellRing, BellOff, ExternalLink, Loader2,
   Target, TrendingUp, XCircle,
+  Volume2, VolumeX, Clock, ScrollText, X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Card, CardContent } from "./ui/card";
@@ -15,6 +16,9 @@ import {
   addToWatchlist,
   removeFromWatchlist,
   patchWatchlist,
+  snoozeAlerts,
+  muteAlerts,
+  fetchAlertLog,
 } from "../lib/api";
 
 // Poll the backend every 15s while the tab is visible. The backend itself
@@ -295,13 +299,58 @@ function FibSignalBadge({ fib }) {
   );
 }
 
-function WatchlistRow({ token, onRemove, onToggleFib }) {
+// ---------------------------------------------------------------------------
+// Telegram alert state helpers
+// ---------------------------------------------------------------------------
+
+function fmtRelativeFuture(ts) {
+  if (!ts) return null;
+  const ms = ts * 1000 - Date.now();
+  if (ms <= 0) return null;
+  const mins = Math.round(ms / 60_000);
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.round(hours / 24)}d`;
+}
+
+function fmtRelativePast(ts) {
+  if (!ts) return "—";
+  const ms = Date.now() - ts * 1000;
+  if (ms < 0) return "just now";
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.floor(h / 24)}d ago`;
+}
+
+const TRIGGER_META = {
+  fib_entry:       { badge: "🎯", label: "Fib ENTRY",  push: true  },
+  fib_watching:    { badge: "👀", label: "In zone",    push: false },
+  fib_invalidated: { badge: "💀", label: "Invalidated",push: false },
+  bleed_watch:     { badge: "🟡", label: "Watch",      push: false },
+  bleed_bleeding:  { badge: "🩸", label: "Bleeding",   push: true  },
+  bleed_critical:  { badge: "🔴", label: "Critical",   push: true  },
+  bleed_dead:      { badge: "⚫", label: "Dead",       push: true  },
+};
+
+function triggerMeta(t) {
+  return TRIGGER_META[t] || { badge: "·", label: t, push: false };
+}
+
+function WatchlistRow({ token, onRemove, onToggleFib, onMute, onSnooze }) {
   const meta = tierMeta(token.tier);
   const TierIcon = meta.icon;
   const liq = token.liquidity || {};
   const dexUrl = token.pair_address
     ? `https://dexscreener.com/solana/${token.pair_address}`
     : `https://dexscreener.com/solana/${token.mint}`;
+  const alerts = token.alerts || {};
+  const muted = !!alerts.muted;
+  const snoozeRemaining = fmtRelativeFuture(alerts.snoozed_until);
 
   return (
     <motion.div
@@ -400,6 +449,38 @@ function WatchlistRow({ token, onRemove, onToggleFib }) {
           </button>
           <button
             type="button"
+            onClick={() => onSnooze(token.mint, 1)}
+            className={`inline-flex items-center justify-center h-7 w-7 rounded-md border ${
+              snoozeRemaining
+                ? "border-[hsl(var(--warning)/0.5)] text-[hsl(var(--warning))] bg-[hsl(var(--warning)/0.08)]"
+                : "border-[hsl(var(--border))] hover:bg-[hsl(var(--bg-elev-3))]"
+            }`}
+            title={
+              snoozeRemaining
+                ? `Snoozed (${snoozeRemaining} left) — click to extend 1h`
+                : "Snooze Telegram alerts for 1 hour"
+            }
+            aria-label="Snooze Telegram alerts"
+            data-testid={`watchlist-snooze-${token.mint}`}
+          >
+            <Clock size={13} />
+          </button>
+          <button
+            type="button"
+            onClick={() => onMute(token.mint, !muted)}
+            className={`inline-flex items-center justify-center h-7 w-7 rounded-md border ${
+              muted
+                ? "border-[hsl(var(--danger)/0.5)] text-[hsl(var(--danger))] bg-[hsl(var(--danger)/0.08)]"
+                : "border-[hsl(var(--border))] hover:bg-[hsl(var(--bg-elev-3))]"
+            }`}
+            title={muted ? "Unmute Telegram alerts for this mint" : "Mute Telegram alerts for this mint"}
+            aria-label="Toggle mute"
+            data-testid={`watchlist-mute-${token.mint}`}
+          >
+            {muted ? <VolumeX size={13} /> : <Volume2 size={13} />}
+          </button>
+          <button
+            type="button"
             onClick={() => onRemove(token.mint)}
             className="inline-flex items-center justify-center h-7 w-7 rounded-md border border-[hsl(var(--border))] hover:bg-[hsl(var(--danger)/0.1)] hover:text-[hsl(var(--danger))] hover:border-[hsl(var(--danger)/0.4)]"
             title="Stop watching"
@@ -411,6 +492,15 @@ function WatchlistRow({ token, onRemove, onToggleFib }) {
         </div>
         {token.track_fib && token.fib ? (
           <FibSignalBadge fib={token.fib} />
+        ) : null}
+        {muted ? (
+          <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border border-[hsl(var(--danger)/0.4)] bg-[hsl(var(--danger)/0.1)] text-[hsl(var(--danger))]">
+            <VolumeX size={10} /> Muted
+          </span>
+        ) : snoozeRemaining ? (
+          <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded border border-[hsl(var(--warning)/0.4)] bg-[hsl(var(--warning)/0.1)] text-[hsl(var(--warning))]">
+            <Clock size={10} /> Snoozed {snoozeRemaining}
+          </span>
         ) : null}
       </div>
 
@@ -540,6 +630,150 @@ function maybeNotifyFibEntry(token, firedFibRef) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// AlertLogDrawer — slides in from the right; lists the last 50 Telegram alerts
+// from /api/alerts/log. Used for journaling decisions ("did I take the fib_entry
+// at 19:42? what was the price?").
+// ---------------------------------------------------------------------------
+
+function AlertLogDrawer({ open, onClose }) {
+  const [rows, setRows] = React.useState([]);
+  const [loading, setLoading] = React.useState(false);
+  const [err, setErr] = React.useState(null);
+
+  const load = React.useCallback(async () => {
+    setLoading(true);
+    setErr(null);
+    try {
+      const data = await fetchAlertLog(50, null);
+      setRows(Array.isArray(data?.alerts) ? data.alerts : []);
+    } catch (e) {
+      setErr(String(e?.response?.data?.detail || e?.message || "failed"));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (open) load();
+  }, [open, load]);
+
+  if (!open) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Watchlist alert log"
+      data-testid="alert-log-drawer"
+    >
+      {/* backdrop */}
+      <div
+        className="absolute inset-0 bg-black/40"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+      <motion.aside
+        initial={{ x: "100%" }}
+        animate={{ x: 0 }}
+        exit={{ x: "100%" }}
+        transition={{ type: "tween", duration: 0.2 }}
+        className="relative w-full sm:w-[480px] h-full bg-[hsl(var(--bg-elev-1))] border-l border-[hsl(var(--border))] shadow-xl flex flex-col"
+      >
+        <div className="flex items-center justify-between px-4 py-3 border-b border-[hsl(var(--border))]">
+          <div className="flex items-center gap-2">
+            <ScrollText size={15} className="text-[hsl(var(--muted))]" />
+            <div>
+              <h3 className="text-sm font-semibold">Alert log</h3>
+              <p className="text-[11px] text-[hsl(var(--muted))]">
+                Last 50 Telegram alerts — keep IDs for your journal.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={load}
+              disabled={loading}
+              data-testid="alert-log-refresh"
+            >
+              {loading ? <Loader2 size={12} className="animate-spin" /> : "Refresh"}
+            </Button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close alert log"
+              className="inline-flex items-center justify-center h-7 w-7 rounded-md border border-[hsl(var(--border))] hover:bg-[hsl(var(--bg-elev-3))]"
+              data-testid="alert-log-close"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        </div>
+        <div className="flex-1 overflow-y-auto px-3 py-2 space-y-1.5">
+          {err ? (
+            <div className="text-xs text-[hsl(var(--danger))] py-4 text-center">{err}</div>
+          ) : loading && rows.length === 0 ? (
+            <div className="text-xs text-[hsl(var(--muted))] py-6 text-center">Loading…</div>
+          ) : rows.length === 0 ? (
+            <div className="text-xs text-[hsl(var(--muted))] py-6 text-center border border-dashed border-[hsl(var(--border))] rounded-md">
+              No alerts yet. The first Fib entry or Bleed transition will land here.
+            </div>
+          ) : (
+            rows.map((row) => {
+              const meta = triggerMeta(row.trigger_type);
+              const ok = row.sent_ok === 1 || row.sent_ok === true;
+              const aid = row.id;
+              return (
+                <div
+                  key={aid}
+                  className="px-2.5 py-2 rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--bg-elev-2))]"
+                  data-testid={`alert-log-row-${aid}`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span>{meta.badge}</span>
+                      <span className="font-medium truncate">
+                        {row.ticker || shortMint(row.mint)}
+                      </span>
+                      <span className="text-[hsl(var(--muted))]">· {meta.label}</span>
+                      {meta.push ? (
+                        <Badge variant="danger" className="h-4 px-1 text-[9px]">PUSH</Badge>
+                      ) : (
+                        <Badge variant="muted" className="h-4 px-1 text-[9px]">silent</Badge>
+                      )}
+                    </div>
+                    <span
+                      className={`text-[10px] font-mono ${
+                        ok ? "text-[hsl(var(--success))]" : "text-[hsl(var(--danger))]"
+                      }`}
+                      title={row.error || (ok ? "delivered" : "failed")}
+                    >
+                      {ok ? "✓ sent" : "✗ failed"}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 mt-1 text-[10px] text-[hsl(var(--muted))] font-mono">
+                    <span title={aid}>id {aid}</span>
+                    <span>{fmtRelativePast(row.ts)}</span>
+                  </div>
+                  {row.error && !ok ? (
+                    <div className="text-[10px] text-[hsl(var(--danger))] mt-1 truncate" title={row.error}>
+                      {row.error}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })
+          )}
+        </div>
+      </motion.aside>
+    </div>
+  );
+}
+
 export function LiquidityBleedDashboard() {
   const [tokens, setTokens] = React.useState([]);
   const [loading, setLoading] = React.useState(false);
@@ -551,6 +785,7 @@ export function LiquidityBleedDashboard() {
       ? Notification.permission
       : "unsupported"
   );
+  const [logOpen, setLogOpen] = React.useState(false);
   const prevTiersRef = React.useRef(new Map()); // mint -> last tier seen
   const firedKeysRef = React.useRef(new Set());
   const firedFibRef = React.useRef(new Set()); // dedupe Fib entry notifs
@@ -664,6 +899,36 @@ export function LiquidityBleedDashboard() {
     }
   };
 
+  const handleSnooze = async (mint, hours) => {
+    try {
+      await snoozeAlerts(mint, hours);
+      toast.success(`Snoozed ${hours}h`, {
+        description: "Telegram alerts for this mint paused. UI badges keep updating.",
+      });
+      await refresh();
+    } catch (err) {
+      toast.error("Snooze failed", {
+        description: String(err?.response?.data?.detail || err?.message || ""),
+      });
+    }
+  };
+
+  const handleMute = async (mint, nextMuted) => {
+    try {
+      await muteAlerts(mint, nextMuted);
+      toast.success(nextMuted ? "Muted" : "Unmuted", {
+        description: nextMuted
+          ? "Telegram alerts off for this mint. UI badges keep updating."
+          : "Telegram alerts re-enabled.",
+      });
+      await refresh();
+    } catch (err) {
+      toast.error(nextMuted ? "Mute failed" : "Unmute failed", {
+        description: String(err?.response?.data?.detail || err?.message || ""),
+      });
+    }
+  };
+
   const handleToggleFib = async (mint, nextValue) => {
     try {
       await patchWatchlist(mint, nextValue);
@@ -715,8 +980,8 @@ export function LiquidityBleedDashboard() {
           <div>
             <h2 className="text-sm font-semibold">Liquidity Bleed Monitor</h2>
             <p className="text-[11px] text-[hsl(var(--muted))]">
-              Tracks liquidity drawdown on watched pairs. Browser-only — no
-              Telegram spam.
+              Liquidity drawdown + Fib entry signals on watched pairs. Telegram
+              alerts go to the dedicated Watchlist Signals channel.
             </p>
           </div>
         </div>
@@ -740,6 +1005,16 @@ export function LiquidityBleedDashboard() {
               ) : null}
             </div>
           ) : null}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setLogOpen(true)}
+            className="gap-1.5"
+            data-testid="watchlist-open-log"
+          >
+            <ScrollText size={13} /> Alert log
+          </Button>
           <Button
             type="button"
             variant="outline"
@@ -824,12 +1099,15 @@ export function LiquidityBleedDashboard() {
                   token={t}
                   onRemove={handleRemove}
                   onToggleFib={handleToggleFib}
+                  onMute={handleMute}
+                  onSnooze={handleSnooze}
                 />
               ))}
             </AnimatePresence>
           </div>
         )}
       </CardContent>
+      <AlertLogDrawer open={logOpen} onClose={() => setLogOpen(false)} />
     </Card>
   );
 }

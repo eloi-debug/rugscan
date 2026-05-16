@@ -9,6 +9,10 @@ Endpoints:
   POST   /api/watchlist { mint_address, track_fib? }  -> add a mint to the watchlist
   PATCH  /api/watchlist/{mint} { track_fib }          -> toggle Fib entry tracking
   DELETE /api/watchlist/{mint}                        -> remove a mint from the watchlist
+  POST   /api/alerts/snooze { mint, hours }           -> snooze all alerts for a mint
+  POST   /api/alerts/mute { mint, muted }             -> mute/unmute a mint's alerts
+  GET    /api/alerts/log?limit=&mint=                 -> recent Telegram alerts journal
+  POST   /api/telegram/callback                       -> Telegram inline-button webhook
 """
 from __future__ import annotations
 
@@ -32,6 +36,7 @@ from services.liquidity_watcher import (  # noqa: E402
     REGISTRY as LIQUIDITY_REGISTRY,
     start_background_watcher,
 )
+from services import alert_log  # noqa: E402
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -72,6 +77,16 @@ class WatchlistAddRequest(BaseModel):
 
 class WatchlistPatchRequest(BaseModel):
     track_fib: bool
+
+
+class SnoozeRequest(BaseModel):
+    mint: str = Field(..., min_length=32, max_length=64)
+    hours: float = Field(..., ge=0.0, le=720.0)  # 0 clears, up to 30 days
+
+
+class MuteRequest(BaseModel):
+    mint: str = Field(..., min_length=32, max_length=64)
+    muted: bool
 
 
 def _validate_mint(mint: str) -> str:
@@ -203,6 +218,10 @@ def bundles_only(mint: str) -> Dict[str, Any]:
 async def _startup_liquidity_watcher() -> None:
     """Boot the liquidity bleed monitor background loop on app startup."""
     try:
+        alert_log.init_db()
+    except Exception as exc:
+        log.warning("alert_log init failed: %s", exc)
+    try:
         await LIQUIDITY_REGISTRY.load_from_disk()
         start_background_watcher()
     except Exception as exc:
@@ -256,6 +275,76 @@ async def watchlist_remove(mint: str) -> Dict[str, Any]:
     if not removed:
         raise HTTPException(status_code=404, detail="Mint not on watchlist.")
     return {"ok": True, "mint": mint}
+
+
+# ---------------------------------------------------------------------------
+# Alerts: snooze, mute, journal log, Telegram inline-button webhook
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/alerts/snooze")
+async def alerts_snooze(req: SnoozeRequest) -> Dict[str, Any]:
+    """Snooze all Telegram alerts for a mint for N hours. hours=0 clears."""
+    mint = _validate_mint(req.mint)
+    token = await LIQUIDITY_REGISTRY.set_snooze(mint, req.hours)
+    if token is None:
+        raise HTTPException(status_code=404, detail="Mint not on watchlist.")
+    return {"token": token}
+
+
+@app.post("/api/alerts/mute")
+async def alerts_mute(req: MuteRequest) -> Dict[str, Any]:
+    """Mute/unmute all Telegram alerts for a mint indefinitely."""
+    mint = _validate_mint(req.mint)
+    token = await LIQUIDITY_REGISTRY.set_muted(mint, req.muted)
+    if token is None:
+        raise HTTPException(status_code=404, detail="Mint not on watchlist.")
+    return {"token": token}
+
+
+@app.get("/api/alerts/log")
+async def alerts_log_recent(
+    limit: int = 50, mint: Optional[str] = None
+) -> Dict[str, Any]:
+    """Return the most recent alerts for the AlertLogDrawer journal view."""
+    if mint:
+        mint = _validate_mint(mint)
+    limit = max(1, min(int(limit), 500))
+    rows = alert_log.recent(limit=limit, mint=mint)
+    return {"alerts": rows, "count": len(rows)}
+
+
+@app.post("/api/telegram/callback")
+async def telegram_callback(update: Dict[str, Any]) -> Dict[str, Any]:
+    """Webhook target for Telegram inline-button callbacks.
+
+    Configure once via:
+      curl -X POST "https://api.telegram.org/bot$TOKEN/setWebhook" \
+        -d "url=https://<host>/api/telegram/callback"
+
+    Supported callback_data formats:
+      snooze_1h:<alert_id>   -> snooze that mint for 1 hour
+      mute:<mint>            -> mute that mint indefinitely
+    """
+    cq = update.get("callback_query") or {}
+    data = (cq.get("data") or "").strip()
+    if not data or ":" not in data:
+        return {"ok": True, "ignored": "no callback_data"}
+    action, _, arg = data.partition(":")
+    try:
+        if action == "snooze_1h":
+            row = alert_log.get(arg)
+            if not row:
+                return {"ok": True, "ignored": "alert id unknown"}
+            await LIQUIDITY_REGISTRY.set_snooze(row["mint"], 1.0)
+            return {"ok": True, "action": "snooze_1h", "mint": row["mint"]}
+        if action == "mute":
+            mint = _validate_mint(arg)
+            await LIQUIDITY_REGISTRY.set_muted(mint, True)
+            return {"ok": True, "action": "mute", "mint": mint}
+    except Exception as exc:
+        log.warning("telegram callback handler failed: %s", exc)
+    return {"ok": True, "ignored": "unknown action"}
 
 
 if __name__ == "__main__":
