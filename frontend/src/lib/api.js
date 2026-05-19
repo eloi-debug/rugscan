@@ -78,3 +78,42 @@ export async function fetchAlertLog(limit = 50, mint = null) {
   const { data } = await api.get("/alerts/log", { params });
   return data; // { alerts: [...], count }
 }
+
+// ---------------------------------------------------------------------------
+// F2 \u2014 Positions (manual "in position" tag + exit signals)
+// ---------------------------------------------------------------------------
+
+export async function fetchPositions() {
+  const { data } = await api.get("/positions");
+  return data; // { open: [...], recent_closed: [...] }
+}
+
+export async function openPosition({
+  mintAddress,
+  entryPrice,
+  sizeSol,
+  feesBufferPct = 1.5,
+  thesis = null,
+}) {
+  const { data } = await api.post("/positions", {
+    mint_address: mintAddress,
+    entry_price: entryPrice,
+    size_sol: sizeSol,
+    fees_buffer_pct: feesBufferPct,
+    thesis,
+  });
+  return data; // { position: {...} }
+}
+
+export async function closePosition(positionId, {
+  exitPrice = null,
+  reason = "manual",
+  armReentryGuard = true,
+} = {}) {
+  const { data } = await api.post(`/positions/${positionId}/close`, {
+    exit_price: exitPrice,
+    reason,
+    arm_reentry_guard: armReentryGuard,
+  });
+  return data; // { position: {...} }
+}

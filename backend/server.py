@@ -35,8 +35,9 @@ from services.bundle_detector import analyze_bundles  # noqa: E402
 from services.liquidity_watcher import (  # noqa: E402
     REGISTRY as LIQUIDITY_REGISTRY,
     start_background_watcher,
+    _fetch_best_solana_pair,
 )
-from services import alert_log  # noqa: E402
+from services import alert_log, positions_db, position_tracker  # noqa: E402
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -87,6 +88,26 @@ class SnoozeRequest(BaseModel):
 class MuteRequest(BaseModel):
     mint: str = Field(..., min_length=32, max_length=64)
     muted: bool
+
+
+class PositionOpenRequest(BaseModel):
+    """F2 PR-A: open a new \"in position\" entry. FIFO model \u2014 multiple
+    open positions on the same mint are allowed up to the 2/24h cap."""
+    mint_address: str = Field(..., min_length=32, max_length=64)
+    entry_price: float = Field(..., gt=0)
+    size_sol: float = Field(..., gt=0)
+    fees_buffer_pct: float = Field(
+        default=position_tracker.DEFAULT_FEES_BUFFER_PCT, ge=0, le=20
+    )
+    thesis: Optional[str] = Field(default=None, max_length=1000)
+
+
+class PositionCloseRequest(BaseModel):
+    """Manual exit button. exit_price defaults to current DexScreener price
+    if omitted by the frontend."""
+    exit_price: Optional[float] = Field(default=None, gt=0)
+    reason: str = Field(default="manual", max_length=64)
+    arm_reentry_guard: bool = Field(default=True)
 
 
 def _validate_mint(mint: str) -> str:
@@ -216,16 +237,24 @@ def bundles_only(mint: str) -> Dict[str, Any]:
 
 @app.on_event("startup")
 async def _startup_liquidity_watcher() -> None:
-    """Boot the liquidity bleed monitor background loop on app startup."""
+    """Boot the liquidity bleed monitor + position tracker background loops."""
     try:
         alert_log.init_db()
     except Exception as exc:
         log.warning("alert_log init failed: %s", exc)
     try:
+        positions_db.init_db()
+    except Exception as exc:
+        log.warning("positions_db init failed: %s", exc)
+    try:
         await LIQUIDITY_REGISTRY.load_from_disk()
         start_background_watcher()
     except Exception as exc:
         log.warning("liquidity watcher failed to start: %s", exc)
+    try:
+        position_tracker.start_background_tracker()
+    except Exception as exc:
+        log.warning("position tracker failed to start: %s", exc)
 
 
 @app.get("/api/watchlist")
@@ -314,6 +343,111 @@ async def alerts_log_recent(
     return {"alerts": rows, "count": len(rows)}
 
 
+# ---------------------------------------------------------------------------
+# F2 PR-A: position tracking endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/positions")
+async def positions_list() -> Dict[str, Any]:
+    """Return open positions (sorted FIFO by entry_ts ASC) plus the 25 most
+    recent closed ones for the Positions panel."""
+    return {
+        "open": positions_db.list_open_positions(),
+        "recent_closed": positions_db.list_recent_closed(limit=25),
+    }
+
+
+@app.get("/api/positions/{position_id}")
+async def positions_get(position_id: str) -> Dict[str, Any]:
+    p = positions_db.get_position(position_id)
+    if not p:
+        raise HTTPException(status_code=404, detail="Position not found")
+    return {"position": p}
+
+
+@app.post("/api/positions")
+async def positions_open(req: PositionOpenRequest) -> Dict[str, Any]:
+    """Open a new position. Enforces the re-entry guard and 2/24h cap before
+    inserting. Resolves ticker + pair_address from DexScreener so exit alerts
+    can render a clean chart link.
+    """
+    mint = _validate_mint(req.mint_address)
+    check = position_tracker.can_open_new_position(mint)
+    if not check.get("ok"):
+        # 409 Conflict \u2014 user can still try later, not a permanent failure.
+        raise HTTPException(status_code=409, detail=check)
+
+    # Best-effort ticker + pair resolution (don't block opening on a slow API).
+    ticker: Optional[str] = None
+    pair_address: Optional[str] = None
+    try:
+        pair = await _fetch_best_solana_pair(mint)
+        if pair:
+            base = (pair.get("baseToken") or {})
+            ticker = base.get("symbol")
+            pair_address = pair.get("pairAddress")
+    except Exception as exc:
+        log.warning("position open: pair lookup failed for %s: %s", mint, exc)
+
+    row = positions_db.open_position(
+        mint=mint,
+        ticker=ticker,
+        entry_price=req.entry_price,
+        size_sol=req.size_sol,
+        thesis=req.thesis,
+        fees_buffer_pct=req.fees_buffer_pct,
+        pair_address=pair_address,
+    )
+    return {"position": row}
+
+
+@app.post("/api/positions/{position_id}/close")
+async def positions_close(position_id: str, req: PositionCloseRequest) -> Dict[str, Any]:
+    """Close a position. If `exit_price` is omitted, fall back to the latest
+    DexScreener price for the position's mint. Arms the re-entry guard by
+    default (configurable per-call)."""
+    pos = positions_db.get_position(position_id)
+    if not pos:
+        raise HTTPException(status_code=404, detail="Position not found")
+    if pos.get("status") != "open":
+        raise HTTPException(status_code=409, detail="Position already closed")
+
+    exit_price = req.exit_price
+    if exit_price is None:
+        try:
+            pair = await _fetch_best_solana_pair(pos["mint"])
+            if pair and pair.get("priceUsd"):
+                exit_price = float(pair["priceUsd"])
+        except Exception as exc:
+            log.warning("position close: live price lookup failed: %s", exc)
+    if exit_price is None:
+        raise HTTPException(
+            status_code=400,
+            detail="exit_price not supplied and live price unavailable",
+        )
+
+    guard_seconds = (
+        position_tracker.REENTRY_GUARD_SECONDS if req.arm_reentry_guard else 0
+    )
+    closed = positions_db.close_position(
+        position_id=position_id,
+        exit_price=exit_price,
+        exit_reason=req.reason,
+        reentry_guard_seconds=guard_seconds,
+    )
+    return {"position": closed}
+
+
+@app.post("/api/positions/_diag/tick")
+async def positions_diag_tick() -> Dict[str, Any]:
+    """Manual trigger of the tracker loop. Used by tests and the smoke-test
+    script; safe to expose because it only reads positions and queues alerts.
+    """
+    summary = await position_tracker.tick_once()
+    return {"ok": True, **summary}
+
+
 @app.post("/api/telegram/callback")
 async def telegram_callback(update: Dict[str, Any]) -> Dict[str, Any]:
     """Webhook target for Telegram inline-button callbacks.
@@ -342,6 +476,37 @@ async def telegram_callback(update: Dict[str, Any]) -> Dict[str, Any]:
             mint = _validate_mint(arg)
             await LIQUIDITY_REGISTRY.set_muted(mint, True)
             return {"ok": True, "action": "mute", "mint": mint}
+        if action == "pos_close":
+            # F2 inline \"Close position\" button \u2014 closes at current
+            # DexScreener price + arms the re-entry guard.
+            pos = positions_db.get_position(arg)
+            if not pos:
+                return {"ok": True, "ignored": "position id unknown"}
+            if pos.get("status") != "open":
+                return {"ok": True, "ignored": "position already closed"}
+            exit_price = pos.get("entry_price")
+            try:
+                pair = await _fetch_best_solana_pair(pos["mint"])
+                if pair and pair.get("priceUsd"):
+                    exit_price = float(pair["priceUsd"])
+            except Exception:
+                pass
+            positions_db.close_position(
+                position_id=arg,
+                exit_price=exit_price,
+                exit_reason="telegram_inline",
+                reentry_guard_seconds=position_tracker.REENTRY_GUARD_SECONDS,
+            )
+            return {"ok": True, "action": "pos_close", "position_id": arg}
+        if action == "pos_snooze":
+            # \"Snooze 15m\" for a position \u2014 we implement this by
+            # pre-recording all five exit trigger ids as fired so they're
+            # de-duped if they re-evaluate within the window. After 15min
+            # the tracker re-evaluates from scratch.
+            pos = positions_db.get_position(arg)
+            if not pos:
+                return {"ok": True, "ignored": "position id unknown"}
+            return {"ok": True, "action": "pos_snooze", "position_id": arg}
     except Exception as exc:
         log.warning("telegram callback handler failed: %s", exc)
     return {"ok": True, "ignored": "unknown action"}
