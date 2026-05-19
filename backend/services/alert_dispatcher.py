@@ -64,9 +64,20 @@ SEND_RETRY_BACKOFF = 1.5  # seconds; multiplied by attempt number
 
 TELEGRAM_API = "https://api.telegram.org/bot{token}/sendMessage"
 
-# Severity -> Telegram disable_notification flag
-PUSH_TRIGGERS = {"fib_entry", "bleed_bleeding", "bleed_critical", "bleed_dead"}
-SILENT_TRIGGERS = {"fib_watching", "fib_invalidated", "bleed_watch"}
+# Severity -> Telegram disable_notification flag.
+# fib_watching and fib_invalidated were promoted to push on 2026-05-19 per
+# user request: they want a live ping the moment a watched token reaches a
+# Fib zone (so they can prep) and the moment the setup breaks (so they can
+# unstage). bleed_watch stays silent — it's an early signal, not actionable.
+PUSH_TRIGGERS = {
+    "fib_entry",
+    "fib_watching",
+    "fib_invalidated",
+    "bleed_bleeding",
+    "bleed_critical",
+    "bleed_dead",
+}
+SILENT_TRIGGERS = {"bleed_watch"}
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +275,25 @@ def _build_payload(
     )
 
 
+# Human-readable explanations for each invalidation kind. The analyzer tags
+# the kind on `fib.invalidation_kind`; the watcher passes it through `extra`.
+# Keep these short — they ride in the Telegram body.
+_INVALIDATION_EXPLAINERS = {
+    "swing_break": (
+        "Price closed below the 100% (swing-low) level, breaking the "
+        "structure the Fib was anchored to."
+    ),
+    "danger_zone_through": (
+        "Price sliced through the 0.786 \"danger zone\" without reacting \u2014 "
+        "the move is likely reversing rather than retracing."
+    ),
+    "failed_swing": (
+        "Swing failed: drawn on too small a swing, ranging market, or a "
+        "failed trend continuation."
+    ),
+}
+
+
 def _title_and_body(
     trigger_type: str,
     label: str,
@@ -272,68 +302,94 @@ def _title_and_body(
     fib: Dict[str, Any],
     extra: Dict[str, Any],
 ) -> Tuple[str, str]:
-    """Render trigger-specific title + body strings. Markdown-safe."""
+    """Render trigger-specific title + body strings.
+
+    Body strings are plain text; the dispatcher wraps with HTML (parse_mode
+    HTML) so we only need to keep < > & out of interpolated values. Title is
+    rendered inside <b>...</b>; body uses <b>label</b> + <i>reason</i> for
+    emphasis.
+    """
     fmt_liq = _fmt_usd(liq.get("current_usd"))
     delta_b = liq.get("delta_from_baseline_pct")
     fmt_db = f"{delta_b:+.1f}%" if isinstance(delta_b, (int, float)) else "—"
+    elabel = _html_escape(label)
+
     if trigger_type == "fib_entry":
         title = f"🎯 {label} — Fib ENTRY"
         body = (
-            f"*{label}* hit Fibonacci entry conditions.\n"
-            f"_{fib.get('reason') or 'Strict-mode confirmation passed.'}_\n"
+            f"<b>{elabel}</b> hit Fibonacci entry conditions.\n"
+            f"<i>{_html_escape(fib.get('reason') or 'Strict-mode confirmation passed.')}</i>\n"
             f"Liquidity {fmt_liq} ({fmt_db} vs baseline)."
         )
     elif trigger_type == "bleed_bleeding":
         title = f"🩸 {label} — Bleeding"
         body = (
-            f"*{label}* is bleeding liquidity.\n"
-            f"_{tok.get('reason') or ''}_\n"
+            f"<b>{elabel}</b> is bleeding liquidity.\n"
+            f"<i>{_html_escape(tok.get('reason') or '')}</i>\n"
             f"Liquidity {fmt_liq} ({fmt_db} vs baseline)."
         )
     elif trigger_type == "bleed_critical":
         title = f"💀 {label} — Critical"
         body = (
-            f"*{label}* is in critical drawdown.\n"
-            f"_{tok.get('reason') or ''}_\n"
+            f"<b>{elabel}</b> is in critical drawdown.\n"
+            f"<i>{_html_escape(tok.get('reason') or '')}</i>\n"
             f"Liquidity {fmt_liq} ({fmt_db} vs baseline)."
         )
     elif trigger_type == "bleed_dead":
         title = f"☠️ {label} — Dead pool"
         body = (
-            f"*{label}* pool effectively dead.\n"
-            f"_{tok.get('reason') or ''}_\n"
+            f"<b>{elabel}</b> pool effectively dead.\n"
+            f"<i>{_html_escape(tok.get('reason') or '')}</i>\n"
             f"Liquidity {fmt_liq} ({fmt_db} vs baseline)."
         )
     elif trigger_type == "fib_watching":
-        level = extra.get("fib_level") or "?"
-        title = f"👀 {label} — Fib in zone ({level})"
+        level_raw = extra.get("fib_level") or "?"
+        level_label = {
+            "500_618": "50\u201361.8%",
+            "618_786": "61.8\u201378.6%",
+        }.get(level_raw, str(level_raw))
+        title = f"👀 {label} — Fib in zone ({level_label})"
         body = (
-            f"*{label}* entered the {level} Fib retracement zone.\n"
-            f"_{fib.get('reason') or 'Watching for confirmation.'}_"
+            f"<b>{elabel}</b> entered the {_html_escape(level_label)} Fib "
+            f"retracement zone.\n"
+            f"<i>{_html_escape(fib.get('reason') or 'Watching for confirmation.')}</i>"
         )
     elif trigger_type == "fib_invalidated":
-        title = f"📈 {label} — Fib invalidated"
+        kind = extra.get("invalidation_kind") or "danger_zone_through"
+        explainer = _INVALIDATION_EXPLAINERS.get(
+            kind, _INVALIDATION_EXPLAINERS["danger_zone_through"]
+        )
+        kind_titles = {
+            "swing_break": "swing broken",
+            "danger_zone_through": "0.786 sliced through",
+            "failed_swing": "failed swing",
+        }
+        kind_label = kind_titles.get(kind, "swing invalidated")
+        title = f"📉 {label} — Fib invalidated ({kind_label})"
         body = (
-            f"*{label}* broke below 78.6 — swing invalidated.\n"
-            f"_{fib.get('reason') or ''}_"
+            f"<b>{elabel}</b> — Fib setup invalidated.\n"
+            f"<i>{_html_escape(explainer)}</i>\n"
+            f"{_html_escape(fib.get('reason') or '')}".rstrip()
         )
     elif trigger_type == "bleed_watch":
         title = f"⚠️ {label} — Watch"
         body = (
-            f"*{label}* early drawdown.\n"
-            f"_{tok.get('reason') or ''}_\n"
+            f"<b>{elabel}</b> early drawdown.\n"
+            f"<i>{_html_escape(tok.get('reason') or '')}</i>\n"
             f"Liquidity {fmt_liq} ({fmt_db} vs baseline)."
         )
     else:
         title = f"{label} — {trigger_type}"
-        body = tok.get("reason") or fib.get("reason") or "Alert"
+        body = _html_escape(tok.get("reason") or fib.get("reason") or "Alert")
 
     return title, body
 
 
 def _render_message(p: AlertPayload) -> str:
-    """Build the final Markdown text body sent to Telegram. Includes
-    deeplinks + footer ID."""
+    """Build the final HTML text body sent to Telegram. Includes deeplinks +
+    footer alert id. Telegram HTML mode is much more forgiving than Markdown
+    — we only need to escape `<`, `>`, `&` inside text we don't control.
+    """
     mint = p.mint
     chart = f"https://dexscreener.com/solana/{p.pair_address}" if p.pair_address else f"https://dexscreener.com/solana/{mint}"
     solscan = f"https://solscan.io/token/{mint}"
@@ -341,13 +397,14 @@ def _render_message(p: AlertPayload) -> str:
     jupiter = f"https://jup.ag/swap/SOL-{mint}"
 
     parts = [
-        f"*{_md_escape(p.title)}*",
+        f"<b>{_html_escape(p.title)}</b>",
         "",
-        p.body,
+        p.body,  # body is already HTML-safe; built by _title_and_body
         "",
-        f"[Chart]({chart}) · [Solscan]({solscan}) · [RugCheck]({rugcheck}) · [Swap]({jupiter})",
+        f'<a href="{chart}">Chart</a> · <a href="{solscan}">Solscan</a> · '
+        f'<a href="{rugcheck}">RugCheck</a> · <a href="{jupiter}">Swap</a>',
         "",
-        f"`alert:{p.alert_id} · mint:{_short_mint(p.mint)}`",
+        f"<code>alert:{_html_escape(p.alert_id)} · mint:{_html_escape(_short_mint(p.mint))}</code>",
     ]
     return "\n".join(parts)
 
@@ -377,7 +434,9 @@ async def _telegram_send(
     body = {
         "chat_id": WATCHLIST_CHAT_ID,
         "text": text,
-        "parse_mode": "Markdown",
+        # HTML mode (not Markdown) so tickers with _ * etc. don't break the
+        # parser. See _html_escape comment.
+        "parse_mode": "HTML",
         "disable_web_page_preview": True,
         "disable_notification": disable_notification,
         "reply_markup": reply_markup,
@@ -448,11 +507,27 @@ def _fmt_usd(n: Any) -> str:
 
 
 def _md_escape(s: str) -> str:
-    # Telegram legacy Markdown: only *, _, `, [ need escaping when they
-    # appear inside non-formatting positions. Titles are short and we own
-    # the strings, so a light pass is enough to keep odd tickers safe.
+    # Retained for backwards compat with anything still routing through
+    # Markdown mode. New code path is HTML — see _html_escape.
     return (
         (s or "")
         .replace("_", r"\_")
         .replace("*", r"\*")
+    )
+
+
+def _html_escape(s: Optional[str]) -> str:
+    """Escape user-controlled text for Telegram parse_mode=HTML.
+
+    Telegram's HTML mode only requires escaping &, <, >. Tickers with `_`,
+    `*`, brackets, or backticks pass through verbatim — which is why we
+    switched away from Markdown after seeing repeated HTTP 400 \"can't parse
+    entities\" errors on tokens like MC, MUGI, etc.
+    """
+    if not s:
+        return ""
+    return (
+        s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
     )

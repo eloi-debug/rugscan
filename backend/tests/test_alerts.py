@@ -173,39 +173,60 @@ async def test_snooze_past_allows():
 
 
 async def test_severity_silent_passes_disable_notification():
+    # Only bleed_watch remains silent after the 2026-05-19 policy change.
     fake = FakeClient(FakeResp())
     with patch("services.alert_dispatcher.httpx.AsyncClient", return_value=fake):
         await alert_dispatcher.dispatch_alert(
-            trigger_type="fib_watching",
+            trigger_type="bleed_watch",
             token_api=make_token_api(),
             last_alert_at={},
             muted=False,
             snoozed_until=None,
-            extra={"fib_level": "500_618"},
         )
         assert fake.calls, "should have posted to telegram"
         body = fake.calls[0][1]
         assert body["disable_notification"] is True, (
             "silent severity must set disable_notification=True"
         )
-    print("  ✔ silent severity → disable_notification=True")
+    print("  ✔ silent severity → disable_notification=True (bleed_watch)")
 
 
 async def test_severity_push_does_not_disable():
-    fake = FakeClient(FakeResp())
-    with patch("services.alert_dispatcher.httpx.AsyncClient", return_value=fake):
-        await alert_dispatcher.dispatch_alert(
-            trigger_type="bleed_bleeding",
-            token_api=make_token_api(),
-            last_alert_at={},
-            muted=False,
-            snoozed_until=None,
-        )
-        body = fake.calls[0][1]
-        assert body["disable_notification"] is False, (
-            "push severity (incl. user-override bleed_bleeding) must NOT silence"
-        )
-    print("  ✔ push severity → disable_notification=False (bleed_bleeding override honored)")
+    # Every trigger that should ping the user: bleed_bleeding (user override),
+    # the two Fib signals promoted on 2026-05-19, and the always-push tier.
+    push_triggers = [
+        "bleed_bleeding",
+        "bleed_critical",
+        "bleed_dead",
+        "fib_entry",
+        "fib_watching",      # promoted 2026-05-19
+        "fib_invalidated",   # promoted 2026-05-19
+    ]
+    for trig in push_triggers:
+        fake = FakeClient(FakeResp())
+        extra = {}
+        if trig == "fib_watching":
+            extra = {"fib_level": "500_618"}
+        elif trig == "fib_invalidated":
+            extra = {"invalidation_kind": "swing_break"}
+        with patch("services.alert_dispatcher.httpx.AsyncClient", return_value=fake):
+            await alert_dispatcher.dispatch_alert(
+                trigger_type=trig,
+                token_api=make_token_api(),
+                last_alert_at={},
+                muted=False,
+                snoozed_until=None,
+                extra=extra,
+            )
+            assert fake.calls, f"{trig} should have posted to telegram"
+            body = fake.calls[0][1]
+            assert body["disable_notification"] is False, (
+                f"{trig} must NOT silence (push severity)"
+            )
+            assert body["parse_mode"] == "HTML", (
+                f"{trig} should use HTML parse_mode (Markdown is fragile)"
+            )
+    print("  ✔ push severity → disable_notification=False for all push triggers")
 
 
 async def test_alert_log_records_failure():
@@ -247,6 +268,55 @@ async def test_schema_validation_rejects_malformed():
     print("  ✔ schema validation rejects malformed payloads")
 
 
+async def test_html_escapes_problematic_ticker():
+    """Tokens with `_`, `*`, `<` etc in their symbol used to blow up Telegram's
+    Markdown parser (HTTP 400 "can't parse entities"). HTML mode + html_escape
+    must keep these inert."""
+    api = make_token_api()
+    api["symbol"] = "FOO_BAR<*odd*>"  # nasty mix of markdown + html chars
+    fake = FakeClient(FakeResp())
+    with patch("services.alert_dispatcher.httpx.AsyncClient", return_value=fake):
+        r = await alert_dispatcher.dispatch_alert(
+            trigger_type="fib_watching",
+            token_api=api,
+            last_alert_at={},
+            muted=False,
+            snoozed_until=None,
+            extra={"fib_level": "500_618"},
+        )
+        assert r.sent, r.reason
+        body = fake.calls[0][1]
+        text = body["text"]
+        # Body must contain the escaped form, not the raw < that would
+        # become an unintended HTML tag.
+        assert "&lt;" in text and "&gt;" in text, (
+            "unescaped < or > leaked into Telegram body \u2014 will 400 again"
+        )
+        assert "<*odd*>" not in text, "raw HTML angle brackets must not appear"
+    print("  \u2714 HTML escaping keeps ticker with _ * < > safe")
+
+
+async def test_fib_invalidated_carries_kind_through():
+    """Make sure the analyzer's invalidation_kind reaches the alert body."""
+    fake = FakeClient(FakeResp())
+    with patch("services.alert_dispatcher.httpx.AsyncClient", return_value=fake):
+        r = await alert_dispatcher.dispatch_alert(
+            trigger_type="fib_invalidated",
+            token_api=make_token_api(),
+            last_alert_at={},
+            muted=False,
+            snoozed_until=None,
+            extra={"invalidation_kind": "swing_break"},
+        )
+        assert r.sent, r.reason
+        text = fake.calls[0][1]["text"]
+        assert "100%" in text and "swing-low" in text, (
+            "swing_break invalidation must explain the 100% break in the body"
+        )
+        assert "swing broken" in text, "title should mention swing broken"
+    print("  \u2714 fib_invalidated body explains the classified kind")
+
+
 def test_persist_round_trip_preserves_alert_state():
     pair = {
         "pairAddress": "Pair123",
@@ -283,6 +353,8 @@ async def run_all():
     await test_severity_push_does_not_disable()
     await test_alert_log_records_failure()
     await test_schema_validation_rejects_malformed()
+    await test_html_escapes_problematic_ticker()
+    await test_fib_invalidated_carries_kind_through()
     test_persist_round_trip_preserves_alert_state()
     print("\nALL TESTS PASSED ✓")
 
