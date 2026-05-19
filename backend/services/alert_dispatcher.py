@@ -51,9 +51,23 @@ log = logging.getLogger("rugscan.alert_dispatcher")
 WATCHLIST_BOT_TOKEN = os.environ.get("WATCHLIST_BOT_TOKEN", "").strip()
 WATCHLIST_CHAT_ID = os.environ.get("WATCHLIST_CHAT_ID", "").strip()
 
+# F2 PR-A: dedicated bot for exit signals. Falls back to WATCHLIST_* if not
+# set so existing deployments keep working without env changes.
+EXITS_BOT_TOKEN = os.environ.get("EXITS_BOT_TOKEN", "").strip() or WATCHLIST_BOT_TOKEN
+EXITS_CHAT_ID = os.environ.get("EXITS_CHAT_ID", "").strip() or WATCHLIST_CHAT_ID
+
 # Global kill-switch. Set to "false" to keep the analyzer running but
 # silently drop all outbound Telegram traffic. The watcher UI still works.
 ALERTS_ENABLED = os.environ.get("ALERTS_ENABLED", "true").strip().lower() != "false"
+# Independent kill-switch for the exit bot so F2 can be disabled without
+# touching F1 traffic.
+EXITS_ENABLED = os.environ.get("EXITS_ENABLED", "true").strip().lower() != "false"
+
+# Consolidation window: if multiple exit triggers fire on the same position
+# within this many seconds, they merge into one Telegram message.
+EXIT_CONSOLIDATION_WINDOW_SEC = float(
+    os.environ.get("EXIT_CONSOLIDATION_WINDOW_SEC", "30")
+)
 
 # Per-mint cooldown per trigger type (seconds). Locked at 15 min in the spec.
 COOLDOWN_SECONDS = int(os.environ.get("WATCHLIST_ALERT_COOLDOWN_SECONDS", "900"))
@@ -63,6 +77,41 @@ SEND_RETRIES = 3
 SEND_RETRY_BACKOFF = 1.5  # seconds; multiplied by attempt number
 
 TELEGRAM_API = "https://api.telegram.org/bot{token}/sendMessage"
+
+# Exit trigger registry. Tier ordering matters: when multiple triggers fire
+# inside a consolidation window we surface the highest-priority emoji.
+EXIT_TRIGGER_META: Dict[str, Dict[str, Any]] = {
+    "exit_backstop_25": {
+        "emoji": "🛑",
+        "short": "−25% backstop",
+        "detail": "Hard −25% net P&L backstop hit \u2014 immediate full exit.",
+        "priority": 100,
+    },
+    "exit_t15_hard": {
+        "emoji": "⏱️",
+        "short": "T+15 hard exit",
+        "detail": "Position still red 15 minutes in \u2014 thesis failing, full exit.",
+        "priority": 80,
+    },
+    "exit_t60_recheck": {
+        "emoji": "\U0001f9ed",
+        "short": "T+60 thesis recheck",
+        "detail": "60 minutes in \u2014 re-justify the thesis in writing or exit.",
+        "priority": 60,
+    },
+    "exit_t5_flat": {
+        "emoji": "\u23F0",
+        "short": "T+5 flat",
+        "detail": "5 minutes in and not net green \u2014 consider half exit.",
+        "priority": 40,
+    },
+    "exit_t10_green_move_stop": {
+        "emoji": "\U0001F7E2",
+        "short": "T+10 green",
+        "detail": "10 minutes in and net green \u2014 ratchet stop to entry, let runner breathe.",
+        "priority": 20,
+    },
+}
 
 # Severity -> Telegram disable_notification flag.
 # fib_watching and fib_invalidated were promoted to push on 2026-05-19 per
@@ -76,6 +125,13 @@ PUSH_TRIGGERS = {
     "bleed_bleeding",
     "bleed_critical",
     "bleed_dead",
+    # F2 exit triggers — ALL push. Exit decisions are time-sensitive.
+    "exit_backstop_25",
+    "exit_t5_flat",
+    "exit_t10_green_move_stop",
+    "exit_t15_hard",
+    "exit_t60_recheck",
+    "exit_consolidated",  # the merged message when several fire at once
 }
 SILENT_TRIGGERS = {"bleed_watch"}
 
@@ -168,6 +224,20 @@ async def dispatch_alert(
             sent=False,
             reason=f"snoozed for {int(snoozed_until - now)}s more",
         )
+
+    # 1b. Re-entry guard: suppress F1 entry signals on mints we just exited.
+    # Bleed alerts still fire (the exit was ours, the bleed is informational).
+    if trigger_type in {"fib_entry", "fib_watching"}:
+        try:
+            from services import positions_db  # local import to avoid cycle at module load
+            mint_val = token_api.get("mint") or token_api.get("address") or ""
+            if mint_val and positions_db.is_reentry_guarded(mint_val):
+                return DispatchResult(
+                    sent=False,
+                    reason="reentry_guard active",
+                )
+        except Exception as exc:  # noqa: BLE001 — guard must never break dispatch
+            log.debug("reentry guard lookup failed for %s: %s", trigger_type, exc)
 
     # 2. Cooldown (per mint, per trigger type)
     last = last_alert_at.get(trigger_type)
@@ -428,11 +498,19 @@ async def _telegram_send(
     text: str,
     reply_markup: Dict[str, Any],
     disable_notification: bool,
+    bot_token: Optional[str] = None,
+    chat_id: Optional[str] = None,
 ) -> Tuple[bool, Optional[int], Optional[str]]:
-    """POST to sendMessage with bounded retry. Returns (ok, msg_id, error)."""
-    url = TELEGRAM_API.format(token=WATCHLIST_BOT_TOKEN)
+    """POST to sendMessage with bounded retry. Returns (ok, msg_id, error).
+
+    If `bot_token`/`chat_id` are omitted we fall back to the F1 entry bot
+    (WATCHLIST_*). F2 callers pass EXITS_BOT_TOKEN / EXITS_CHAT_ID.
+    """
+    token = bot_token or WATCHLIST_BOT_TOKEN
+    chat = chat_id or WATCHLIST_CHAT_ID
+    url = TELEGRAM_API.format(token=token)
     body = {
-        "chat_id": WATCHLIST_CHAT_ID,
+        "chat_id": chat,
         "text": text,
         # HTML mode (not Markdown) so tickers with _ * etc. don't break the
         # parser. See _html_escape comment.
@@ -531,3 +609,267 @@ def _html_escape(s: Optional[str]) -> str:
         .replace("<", "&lt;")
         .replace(">", "&gt;")
     )
+
+
+# ===========================================================================
+# F2 PR-A: Exit alert dispatch
+# ===========================================================================
+#
+# Why a parallel function instead of overloading dispatch_alert():
+#   - Exit alerts are anchored on a position_id, not a WatchedToken; the
+#     cooldown / mute model is per-position, not per-mint.
+#   - Consolidation: multiple triggers can fire within a 30s window and we
+#     need to merge them into one Telegram message.
+#   - Routing: F2 uses its own bot/chat by default (EXITS_BOT_TOKEN/CHAT_ID).
+#
+# The shared underlying primitives (alert_log, _telegram_send, severity tier
+# enforcement, HTML escaping) are reused verbatim.
+
+from services import positions_db  # noqa: E402  (kept here to avoid circular
+                                   # imports at module top — positions_db
+                                   # has no inbound deps on this module)
+
+
+@dataclass
+class _ExitConsolidator:
+    """Per-process buffer that holds pending exit triggers per position so
+    we can merge ones that fire within EXIT_CONSOLIDATION_WINDOW_SEC.
+
+    Single source of truth: the position_tracker calls
+    `queue_exit_trigger(position, trigger_id, context)` which either:
+      (a) schedules a delayed send for this position, or
+      (b) appends to an already-scheduled send.
+
+    The background flush task wakes up after the window expires and sends
+    one message listing all triggers. Each trigger is also recorded in the
+    position's `triggers_fired` array so it never fires twice.
+    """
+
+    pending: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    locks: Dict[str, asyncio.Lock] = field(default_factory=dict)
+
+    def _get_lock(self, pid: str) -> asyncio.Lock:
+        if pid not in self.locks:
+            self.locks[pid] = asyncio.Lock()
+        return self.locks[pid]
+
+
+_CONSOLIDATOR = _ExitConsolidator()
+
+
+async def queue_exit_trigger(
+    *,
+    position: Dict[str, Any],
+    trigger_id: str,
+    context: Dict[str, Any],
+) -> DispatchResult:
+    """Enqueue one exit trigger for a position. If a consolidation window
+    is already open for this position we just append; otherwise we open a
+    new window and schedule a flush.
+
+    The function returns immediately with a DispatchResult indicating queue
+    state (`sent=False, reason="queued (consolidation Xs)"`). The actual
+    Telegram send happens asynchronously when the window flushes.
+
+    Args:
+        position: dict row from positions_db (must include id, mint, ticker,
+            entry_price, entry_ts, fees_buffer_pct).
+        trigger_id: one of the keys in EXIT_TRIGGER_META.
+        context: snapshot of current price + P&L numbers for rendering, e.g.
+            {"current_price": 0.0042, "pnl_pct_net": -12.3,
+             "elapsed_sec": 320}.
+    """
+    if not EXITS_ENABLED:
+        return DispatchResult(sent=False, reason="exits disabled by env")
+    if trigger_id not in EXIT_TRIGGER_META:
+        return DispatchResult(sent=False, reason=f"unknown exit trigger {trigger_id}")
+    if not EXITS_BOT_TOKEN or not EXITS_CHAT_ID:
+        return DispatchResult(
+            sent=False,
+            reason="EXITS_BOT_TOKEN or EXITS_CHAT_ID not configured",
+        )
+
+    pid = position.get("id") or ""
+    if not pid:
+        return DispatchResult(sent=False, reason="position missing id")
+
+    # Fire-once gate: record_trigger_fired returns False if it's already
+    # been logged for this position. This is the durable de-dupe.
+    newly_recorded = positions_db.record_trigger_fired(pid, trigger_id)
+    if not newly_recorded:
+        return DispatchResult(sent=False, reason="trigger already fired for position")
+
+    lock = _CONSOLIDATOR._get_lock(pid)
+    async with lock:
+        pending = _CONSOLIDATOR.pending.get(pid)
+        if pending is None:
+            # Open a new consolidation window for this position.
+            _CONSOLIDATOR.pending[pid] = {
+                "position": position,
+                "triggers": [(trigger_id, context)],
+                "opened_at": time.time(),
+            }
+            asyncio.create_task(_flush_after_window(pid))
+            return DispatchResult(
+                sent=False,
+                reason=f"queued (consolidation {int(EXIT_CONSOLIDATION_WINDOW_SEC)}s)",
+            )
+        # Append to an open window.
+        pending["triggers"].append((trigger_id, context))
+        return DispatchResult(sent=False, reason="merged into open consolidation window")
+
+
+async def _flush_after_window(pid: str) -> None:
+    """Sleep the consolidation window, then send the merged exit alert for
+    the given position. Drains the pending entry before sending so any
+    triggers arriving mid-flush get their own window."""
+    try:
+        await asyncio.sleep(EXIT_CONSOLIDATION_WINDOW_SEC)
+    except asyncio.CancelledError:
+        return
+
+    lock = _CONSOLIDATOR._get_lock(pid)
+    async with lock:
+        pending = _CONSOLIDATOR.pending.pop(pid, None)
+    if not pending:
+        return
+
+    triggers: List[Tuple[str, Dict[str, Any]]] = pending["triggers"]
+    if not triggers:
+        return
+    position = pending["position"]
+
+    # Pick the highest-priority trigger as the headline.
+    ranked = sorted(
+        triggers,
+        key=lambda t: EXIT_TRIGGER_META[t[0]]["priority"],
+        reverse=True,
+    )
+    headline_id, headline_ctx = ranked[0]
+
+    # Synthetic trigger_type used for logging / cooldown bucket. If only one
+    # trigger ended up in the window we use its id directly; if multiple, we
+    # log under the synthetic "exit_consolidated" type to make filtering easy.
+    log_trigger_type = headline_id if len(triggers) == 1 else "exit_consolidated"
+
+    text = _render_exit_message(position, ranked)
+    keyboard = _build_exit_keyboard(position)
+
+    alert_id = alert_log.new_alert_id()
+    sent_ok, msg_id, err = await _telegram_send(
+        text=text,
+        reply_markup=keyboard,
+        disable_notification=False,  # all exit alerts are push
+        bot_token=EXITS_BOT_TOKEN,
+        chat_id=EXITS_CHAT_ID,
+    )
+
+    alert_log.record(
+        alert_id=alert_id,
+        mint=position.get("mint", ""),
+        ticker=position.get("ticker"),
+        trigger_type=log_trigger_type,
+        severity="push",
+        payload={
+            "position_id": position.get("id"),
+            "triggers": [t[0] for t in ranked],
+            "context": [t[1] for t in ranked],
+            "headline": headline_id,
+        },
+        sent_ok=sent_ok,
+        telegram_msg_id=msg_id,
+        error=err,
+    )
+
+
+def _render_exit_message(
+    position: Dict[str, Any],
+    ranked_triggers: List[Tuple[str, Dict[str, Any]]],
+) -> str:
+    """Build the HTML message body for an exit alert. Pure function (no IO)."""
+    mint = position.get("mint", "")
+    ticker = position.get("ticker") or _short_mint(mint)
+    elabel = _html_escape(ticker)
+    entry_price = position.get("entry_price") or 0.0
+    entry_ts = position.get("entry_ts") or time.time()
+    fees = position.get("fees_buffer_pct") or 0.0
+
+    headline_id, headline_ctx = ranked_triggers[0]
+    headline_meta = EXIT_TRIGGER_META[headline_id]
+
+    current_price = headline_ctx.get("current_price")
+    pnl_net = headline_ctx.get("pnl_pct_net")
+    elapsed = headline_ctx.get("elapsed_sec")
+
+    if len(ranked_triggers) == 1:
+        title = f"{headline_meta['emoji']} EXIT \u2014 {ticker} ({headline_meta['short']})"
+    else:
+        extras = " + ".join(
+            EXIT_TRIGGER_META[t[0]]["short"] for t in ranked_triggers[1:]
+        )
+        title = (
+            f"{headline_meta['emoji']} EXIT \u2014 {ticker} "
+            f"({headline_meta['short']} + {extras})"
+        )
+
+    lines = [headline_meta["detail"]]
+    if len(ranked_triggers) > 1:
+        lines.append("")
+        lines.append("<b>Other triggers that fired in this window:</b>")
+        for tid, _ in ranked_triggers[1:]:
+            m = EXIT_TRIGGER_META[tid]
+            lines.append(f"\u2022 {m['emoji']} {m['short']} \u2014 {m['detail']}")
+
+    facts: List[str] = []
+    if isinstance(entry_price, (int, float)) and entry_price > 0:
+        facts.append(f"Entry: <code>{entry_price:.6g}</code>")
+    if isinstance(current_price, (int, float)) and current_price > 0:
+        facts.append(f"Now: <code>{current_price:.6g}</code>")
+    if isinstance(pnl_net, (int, float)):
+        facts.append(f"Net P&amp;L: <b>{pnl_net:+.1f}%</b> (after {fees:.1f}% fees)")
+    if isinstance(elapsed, (int, float)):
+        mins = int(elapsed) // 60
+        secs = int(elapsed) % 60
+        facts.append(f"Elapsed: {mins}m{secs:02d}s")
+
+    body_parts = [f"<b>{elabel}</b> \u2014 exit signal", "<i>" + lines[0] + "</i>"]
+    if facts:
+        body_parts.append(" \u00b7 ".join(facts))
+    if len(lines) > 1:
+        body_parts.extend(lines[1:])
+
+    chart = (
+        f"https://dexscreener.com/solana/{position.get('pair_address')}"
+        if position.get("pair_address")
+        else f"https://dexscreener.com/solana/{mint}"
+    )
+    jupiter = f"https://jup.ag/swap/{mint}-SOL"  # SELL side prefilled
+    photon = f"https://photon-sol.tinyastro.io/en/lp/{mint}"
+
+    parts = [
+        f"<b>{_html_escape(title)}</b>",
+        "",
+        "\n".join(body_parts),
+        "",
+        f'<a href="{chart}">Chart</a> \u00b7 <a href="{jupiter}">Sell on Jupiter</a> '
+        f'\u00b7 <a href="{photon}">Photon</a>',
+        "",
+        f"<code>position:{_html_escape(position.get('id') or '')}</code>",
+    ]
+    return "\n".join(parts)
+
+
+def _build_exit_keyboard(position: Dict[str, Any]) -> Dict[str, Any]:
+    """Inline keyboard for the exit message. \"Close position\" wraps a
+    server.py callback that flips status to closed and arms the re-entry
+    guard. \"Snooze 15m\" suppresses further exit alerts for this position.
+    """
+    pid = (position.get("id") or "")[:48]
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "\u2705 Close position", "callback_data": f"pos_close:{pid}"},
+                {"text": "\U0001F507 Snooze 15m", "callback_data": f"pos_snooze:{pid}"},
+            ],
+        ]
+    }

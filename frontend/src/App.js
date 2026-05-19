@@ -19,6 +19,7 @@ import { ResultsSkeleton } from "./components/ResultsSkeleton";
 import { BundleAnalysisCard } from "./components/BundleAnalysisCard";
 import { HoneypotCard } from "./components/HoneypotCard";
 import { LiquidityBleedDashboard } from "./components/LiquidityBleedDashboard";
+import { PositionsPanel } from "./components/PositionsPanel";
 import { scanMint } from "./lib/api";
 import { loadRecent, saveRecent, clearRecent } from "./lib/recent";
 
@@ -199,6 +200,11 @@ export default function App() {
           {/* Liquidity Bleed Monitor — persistent, independent of any scan. */}
           <section className={`${hasReport || scanning ? "pt-6" : "pt-2"} pb-4`}>
             <LiquidityBleedDashboard />
+          </section>
+
+          {/* Positions panel (F2): manual "in position" tagging + exit signals. */}
+          <section className="pb-4">
+            <PositionsPanel />
           </section>
 
           <section
