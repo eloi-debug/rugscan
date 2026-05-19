@@ -732,9 +732,19 @@ class WatchlistRegistry:
                         )
                         pending_alerts.append(("fib_entry", {}))
 
-                    # Fib invalidated — fire on first transition.
+                    # Fib invalidated — fire on first transition. Pass the
+                    # analyzer's classified kind through so the alert body
+                    # can explain *which* invalidation triggered (swing
+                    # break vs danger-zone slice vs failed swing).
                     if new_signal == "invalidated" and prev_signal != "invalidated":
-                        pending_alerts.append(("fib_invalidated", {}))
+                        pending_alerts.append((
+                            "fib_invalidated",
+                            {
+                                "invalidation_kind":
+                                    new_fib.get("invalidation_kind")
+                                    or "danger_zone_through",
+                            },
+                        ))
 
                     # Fib zone watching — fire per newly-crossed active zone
                     # (500_618 or 618_786). "First sample at or below level

@@ -58,6 +58,12 @@ MIN_SELL_VOLUME_DECLINE_PCT = 30.0
 # vs the immediately prior one for strict-mode confirmation.
 MIN_BUY_VOLUME_INCREASE_PCT = 10.0
 
+# An impulse below this magnitude is treated as a "failed swing" — a Fib
+# drawn on too-small a leg, typical of ranging markets. Higher than the
+# MIN_IMPULSE_PCT cutoff (which is the bar to draw a swing at all); this is
+# the bar between "healthy retrace setup" and "don't trust the levels".
+FAILED_SWING_IMPULSE_PCT = 8.0
+
 
 # ---------------------------------------------------------------------------
 # Swing detection
@@ -197,6 +203,10 @@ def analyze(
         "current_price": (samples[-1]["price"] if samples else None),
         "metrics": {"sell_vol_change_pct": None, "buy_vol_change_pct": None},
         "last_entry_ts": (previous_state or {}).get("last_entry_ts"),
+        # Only set when signal == "invalidated"; one of
+        # "swing_break" | "danger_zone_through" | "failed_swing". None
+        # otherwise. Consumed by the alert dispatcher's invalidated body.
+        "invalidation_kind": None,
     }
 
     if len(samples) < 4:
@@ -259,10 +269,30 @@ def analyze(
     if zone == "below_786":
         out["state"] = "invalidated"
         out["signal"] = "invalidated"
-        out["reason"] = (
-            f"Price ${current:.6g} below 78.6% level "
-            f"(${levels['fib_786']:.6g}) — trend invalidated."
-        )
+        # Classify the invalidation so the alert body can tell the user
+        # *why* it broke. Priority order matters: swing_break is the most
+        # severe (the anchor itself failed); danger_zone_through is the
+        # textbook 0.786 slice; failed_swing is the catch-all for setups
+        # that shouldn't have been trusted in the first place.
+        if current < p_lo:
+            out["invalidation_kind"] = "swing_break"
+            out["reason"] = (
+                f"Price ${current:.6g} closed below the 100% swing-low "
+                f"(${p_lo:.6g}) — anchor broken."
+            )
+        elif impulse_pct < FAILED_SWING_IMPULSE_PCT:
+            out["invalidation_kind"] = "failed_swing"
+            out["reason"] = (
+                f"Fib drawn on a small {impulse_pct:.1f}% impulse leg — "
+                f"likely a failed swing or ranging market."
+            )
+        else:
+            out["invalidation_kind"] = "danger_zone_through"
+            out["reason"] = (
+                f"Price ${current:.6g} sliced through 0.786 "
+                f"(${levels['fib_786']:.6g}) without reacting — trend "
+                f"likely reversing."
+            )
         return out
 
     # Price is in or past the watch zone (500 or 618 band).

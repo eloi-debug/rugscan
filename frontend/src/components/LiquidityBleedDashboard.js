@@ -327,14 +327,16 @@ function fmtRelativePast(ts) {
   return `${Math.floor(h / 24)}d ago`;
 }
 
+// Mirrors PUSH_TRIGGERS in backend/services/alert_dispatcher.py.
+// fib_watching and fib_invalidated were promoted to push on 2026-05-19.
 const TRIGGER_META = {
-  fib_entry:       { badge: "🎯", label: "Fib ENTRY",  push: true  },
-  fib_watching:    { badge: "👀", label: "In zone",    push: false },
-  fib_invalidated: { badge: "💀", label: "Invalidated",push: false },
-  bleed_watch:     { badge: "🟡", label: "Watch",      push: false },
-  bleed_bleeding:  { badge: "🩸", label: "Bleeding",   push: true  },
-  bleed_critical:  { badge: "🔴", label: "Critical",   push: true  },
-  bleed_dead:      { badge: "⚫", label: "Dead",       push: true  },
+  fib_entry:       { badge: "🎯", label: "Fib ENTRY",   push: true  },
+  fib_watching:    { badge: "👀", label: "In zone",     push: true  },
+  fib_invalidated: { badge: "📉", label: "Invalidated", push: true  },
+  bleed_watch:     { badge: "🟡", label: "Watch",       push: false },
+  bleed_bleeding:  { badge: "🩸", label: "Bleeding",    push: true  },
+  bleed_critical:  { badge: "🔴", label: "Critical",    push: true  },
+  bleed_dead:      { badge: "⚫", label: "Dead",        push: true  },
 };
 
 function triggerMeta(t) {
