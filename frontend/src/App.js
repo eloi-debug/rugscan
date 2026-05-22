@@ -18,6 +18,7 @@ import { RecentScansDrawer } from "./components/RecentScansDrawer";
 import { ResultsSkeleton } from "./components/ResultsSkeleton";
 import { BundleAnalysisCard } from "./components/BundleAnalysisCard";
 import { HoneypotCard } from "./components/HoneypotCard";
+import { VolumeAuthenticityCard } from "./components/VolumeAuthenticityCard";
 import { LiquidityBleedDashboard } from "./components/LiquidityBleedDashboard";
 import { PositionsPanel } from "./components/PositionsPanel";
 import { scanMint } from "./lib/api";
@@ -277,6 +278,13 @@ export default function App() {
               <div className="lg:col-span-12">
                 <HoneypotCard honeypot={report.honeypot} />
               </div>
+              {report.volume_authenticity ? (
+                <div className="lg:col-span-12">
+                  <VolumeAuthenticityCard
+                    volumeAuthenticity={report.volume_authenticity}
+                  />
+                </div>
+              ) : null}
               <div className="lg:col-span-12">
                 <BundleAnalysisCard mint={report.mint} />
               </div>

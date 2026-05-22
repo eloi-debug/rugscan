@@ -795,6 +795,22 @@ def scan_mint(mint: str, include_bundles: bool = False) -> Dict[str, Any]:
             warnings.append(f"honeypot: {e}")
             out["honeypot"] = None
 
+        # Volume authenticity / wash detection (F3 PR-A). Read-only, safe to
+        # fail \u2014 never block a scan because of wash detection.
+        try:
+            from services.volume_authenticity import analyze as analyze_volume
+            dex_block = out.get("dexscreener") or {}
+            primary = (dex_block.get("primary_pair") or {}) if isinstance(dex_block, dict) else {}
+            pair_addr = primary.get("pairAddress") or primary.get("pair_address") or ""
+            out["volume_authenticity"] = analyze_volume(
+                mint=mint,
+                dexscreener_block=dex_block,
+                pair_address=pair_addr,
+            )
+        except Exception as e:
+            warnings.append(f"volume_authenticity: {e}")
+            out["volume_authenticity"] = None
+
         # Bundle / BRI analysis (opt-in via include_bundles=True or always via /api/bundles)
         out["bundles"] = None
         if include_bundles:
