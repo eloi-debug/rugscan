@@ -588,6 +588,7 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
     else:
         checks.append(RiskCheck("liquidity", "Has DEX Liquidity",
                                 "pass", f"Healthy liquidity: ${liq:,.0f}.", 15))
+    # Liquidity Burn/Lock — fixed weight 15 so the denominator is stable.
     lp_data = report.get("lp_burn") or {}
     if lp_data.get("available"):
         burned = float(lp_data.get("burned_pct") or 0)
@@ -596,26 +597,20 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
         detail = lp_data.get("detail", "")
         if burned >= 90:
             lp_status = "pass"
-            lp_weight = 0
-            lp_detail = detail
         elif locked >= 80:
             lp_status = "warn"
-            lp_weight = 12
-            lp_detail = detail
         else:
             lp_status = "fail"
-            lp_weight = 25
-            lp_detail = detail
         checks.append(RiskCheck(
             "lp_burn", "Liquidity Burn/Lock", lp_status,
-            lp_detail, lp_weight,
+            detail, 15,
             burned_pct=burned, locked_pct=locked,
             unlocked_pct=float(lp_data.get("unlocked_pct") or 0),
             locker=locker))
     else:
         checks.append(RiskCheck(
             "lp_burn", "Liquidity Burn/Lock", "warn",
-            "Unable to verify — treat as unverified.", 12))
+            "Unable to verify — treat as unverified.", 15))
     deployer = report.get("deployer") or {}
     history = report.get("deployer_history") or {}
     init_hits = (history or {}).get("initialize_mint_in_sample", 0) or 0
@@ -645,22 +640,64 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
                 5))
 
     # Honeypot check (Jupiter quote simulation + heuristics).
+    # Fixed weight 15 so the score's denominator stays stable regardless of
+    # outcome — pass earns full credit, warn half, fail zero.
     honeypot = report.get("honeypot") or {}
     if honeypot:
         try:
             from services.honeypot import honeypot_check_payload
             hp_payload = honeypot_check_payload(honeypot)
-            # Conservative weight: fail = 20 (between liquidity 15 and mint_auth 20),
-            # warn = 10, pass/unknown = 5 so honest tokens still earn a little.
             hp_status = hp_payload["status"]
-            hp_weight = 20 if hp_status == "fail" else 10 if hp_status == "warn" else 5
             checks.append(RiskCheck(
                 "honeypot", "Honeypot Check", hp_status,
-                hp_payload["detail"], hp_weight))
+                hp_payload["detail"],
+                0 if hp_status == "unknown" else 15))
         except Exception as e:
             log.warning("honeypot check payload failed: %s", e)
 
-    # BRI bundle risk factor — deduct from score if high coordination detected
+    # Volume Authenticity (F3 PR-A) — wash-trade detector. Inverse of every
+    # other check: a high VA score means MORE wash, not better health.
+    #   organic     -> pass  (full credit)
+    #   suspicious  -> warn  (half credit)
+    #   likely_wash -> fail  (no credit)
+    #   unknown / low confidence -> warn (half credit) — see PR description
+    # Fixed weight 15 (same as Liquidity, Honeypot, Bundle).
+    va = report.get("volume_authenticity") or {}
+    if va.get("ok"):
+        band = (va.get("band") or "").lower()
+        score_val = va.get("score")
+        confidence = (va.get("confidence") or "").lower()
+        sample = va.get("sample") or {}
+        swaps = sample.get("swaps_inspected")
+        signers = sample.get("unique_signers")
+        sample_str = (f" ({swaps} swaps, {signers} unique signers)"
+                      if swaps is not None and signers is not None else "")
+        if band == "organic":
+            va_status = "pass"
+            va_detail = f"Organic trading pattern: VA {score_val}/100{sample_str}."
+        elif band == "suspicious":
+            va_status = "warn"
+            va_detail = f"Suspicious wash signals: VA {score_val}/100{sample_str}."
+        elif band == "likely_wash":
+            va_status = "fail"
+            va_detail = f"Likely wash trading: VA {score_val}/100{sample_str}."
+        else:
+            # band == 'unknown' / low confidence: half credit, don't punish
+            va_status = "warn"
+            conf_label = confidence or "low"
+            va_detail = (f"Inconclusive ({conf_label} confidence): VA "
+                         f"{score_val}/100{sample_str}.")
+        checks.append(RiskCheck("volume_authenticity", "Volume Authenticity",
+                                va_status, va_detail, 15))
+    elif va and va.get("skipped_reason"):
+        # Skipped (e.g. too few swaps to analyze) — don't move the score.
+        checks.append(RiskCheck("volume_authenticity", "Volume Authenticity",
+                                "unknown",
+                                f"Skipped: {va.get('skipped_reason')}", 0))
+
+    # BRI bundle risk factor — deduct from score if high coordination detected.
+    # Fixed weight 15 so the score's denominator stays stable regardless of
+    # outcome — pass earns full credit, warn half, fail zero.
     bundle_report = report.get("bundles") or {}
     avg_bri = bundle_report.get("avg_bri", 0) or 0
     high_clusters = bundle_report.get("high_clusters", 0) or 0
@@ -670,18 +707,15 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
             bri_status = "fail"
             bri_detail = (f"High coordination: {high_clusters} risky clusters, "
                           f"avg BRI {avg_bri}%, {risky_supply}% risky supply.")
-            bri_weight = 15
         elif avg_bri >= 40 or high_clusters >= 1:
             bri_status = "warn"
             bri_detail = (f"Moderate coordination: {high_clusters} risky clusters, "
                           f"avg BRI {avg_bri}%, {risky_supply}% risky supply.")
-            bri_weight = 10
         else:
             bri_status = "pass"
             bri_detail = f"Low coordination risk: avg BRI {avg_bri}%, {risky_supply}% risky supply."
-            bri_weight = 10
         checks.append(RiskCheck("bundle_coordination", "Bundle / Coordination Risk",
-                                bri_status, bri_detail, bri_weight))
+                                bri_status, bri_detail, 15))
 
     earned = 0
     max_score = 0
