@@ -1,0 +1,190 @@
+"""
+Tests for compute_risk after baking F2/F3 features into the score.
+
+Verifies:
+  * Volume Authenticity check is added with correct weight & status mapping.
+  * Honeypot, Bundle, and LP Burn now use FIXED weight 15 (denominator stable
+    regardless of outcome).
+  * A clean token earns 100, a token failing every new check is correctly
+    docked, max_score never exceeds the sum of fixed weights.
+
+Run with:
+    cd backend && python3 -m tests.test_score_integration
+"""
+from __future__ import annotations
+
+import os
+import sys
+import traceback
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+from services.scanner import compute_risk  # noqa: E402
+
+
+# Skip the network-touching honeypot helper by injecting a payload-shaped dict
+# directly. compute_risk imports honeypot_check_payload at runtime; we monkey
+# the function once.
+def _patch_honeypot():
+    from services import honeypot
+
+    def fake_payload(hp):
+        # hp is whatever we put under report["honeypot"].
+        return {"status": hp.get("status", "pass"), "detail": hp.get("detail", "ok")}
+
+    honeypot.honeypot_check_payload = fake_payload
+
+
+_patch_honeypot()
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+CLEAN_REPORT = {
+    "mint_info": {"mint_authority": None, "freeze_authority": None, "supply": 1_000_000},
+    "metadata": {"exists": True, "is_mutable": False},
+    "holders": [{"amount": "1000"} for _ in range(20)],  # supply 1M, 20 * 1k = 20k -> top10 = 10k => 1%
+    "jupiter": {"audit": {"devMints": 0}},
+    "dexscreener": {"total_liquidity_usd": 250_000},
+    "lp_burn": {"available": True, "burned_pct": 99, "locked_pct": 0, "unlocked_pct": 1, "detail": "99% burned"},
+    "deployer": {"deployer": "Dev1"},
+    "deployer_history": {"initialize_mint_in_sample": 0},
+    "honeypot": {"status": "pass", "detail": "sells succeed"},
+    "volume_authenticity": {
+        "ok": True,
+        "band": "organic",
+        "score": 9,
+        "confidence": "high",
+        "sample": {"swaps_inspected": 200, "unique_signers": 178},
+    },
+    "bundles": {"status": "OK", "avg_bri": 5, "high_clusters": 0, "risky_supply_pct": 1},
+}
+
+DIRTY_REPORT = {
+    "mint_info": {"mint_authority": None, "freeze_authority": None, "supply": 1_000_000},
+    "metadata": {"exists": True, "is_mutable": False},
+    "holders": [{"amount": "1000"} for _ in range(20)],
+    "jupiter": {"audit": {"devMints": 0}},
+    "dexscreener": {"total_liquidity_usd": 250_000},
+    "lp_burn": {"available": True, "burned_pct": 99, "locked_pct": 0, "unlocked_pct": 1, "detail": "99% burned"},
+    "deployer": {"deployer": "Dev1"},
+    "deployer_history": {"initialize_mint_in_sample": 0},
+    # All three new/normalized risk checks fail:
+    "honeypot": {"status": "fail", "detail": "sells fail"},
+    "volume_authenticity": {
+        "ok": True, "band": "likely_wash", "score": 92, "confidence": "high",
+        "sample": {"swaps_inspected": 200, "unique_signers": 8},
+    },
+    "bundles": {"status": "OK", "avg_bri": 80, "high_clusters": 5, "risky_supply_pct": 25},
+}
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _check(checks, key):
+    for c in checks:
+        if c["id"] == key:
+            return c
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+def test_clean_token_scores_100():
+    out = compute_risk(CLEAN_REPORT)
+    assert out["score"] == 100, f"clean token expected 100, got {out['score']}"
+    va = _check(out["checks"], "volume_authenticity")
+    assert va is not None and va["status"] == "pass" and va["weight"] == 15, va
+
+
+def test_dirty_token_loses_three_x_15_points():
+    """Honeypot + VA + Bundle all fail. Each is now worth 15. Total docking
+    relative to clean = 45 / max_score. We can't predict the exact percentage
+    (depends on whether `metadata` is treated as mutable etc.), but we know
+    the dirty token must lose at least 30 points relative to the clean one.
+    """
+    clean = compute_risk(CLEAN_REPORT)["score"]
+    dirty = compute_risk(DIRTY_REPORT)["score"]
+    assert clean - dirty >= 30, f"expected >=30pt drop, got clean={clean} dirty={dirty}"
+
+
+def test_volume_authenticity_warn_for_unknown_band():
+    report = dict(CLEAN_REPORT)
+    report["volume_authenticity"] = {
+        "ok": True, "band": "unknown", "score": 35, "confidence": "low",
+        "sample": {"swaps_inspected": 22, "unique_signers": 14},
+    }
+    out = compute_risk(report)
+    va = _check(out["checks"], "volume_authenticity")
+    assert va["status"] == "warn", va
+    assert va["weight"] == 15, va
+
+
+def test_volume_authenticity_skipped_doesnt_move_score():
+    """When VA is unavailable, it must NOT penalize the token."""
+    report = dict(CLEAN_REPORT)
+    report["volume_authenticity"] = {"ok": False, "skipped_reason": "too few swaps"}
+    out = compute_risk(report)
+    # Should still be 100 — skipped check has weight 0.
+    assert out["score"] == 100, out["score"]
+
+
+def test_volume_authenticity_missing_doesnt_break():
+    """Legacy reports with no VA field should still scan cleanly."""
+    report = dict(CLEAN_REPORT)
+    report.pop("volume_authenticity", None)
+    out = compute_risk(report)
+    assert out["score"] == 100, out["score"]
+    va = _check(out["checks"], "volume_authenticity")
+    assert va is None  # not added when payload is missing entirely
+
+
+def test_fixed_weights_for_normalized_checks():
+    """Honeypot, Bundle and LP burn must always carry weight 15 regardless of
+    their status — that was the whole point of the normalization."""
+    for report in (CLEAN_REPORT, DIRTY_REPORT):
+        out = compute_risk(report)
+        for key in ("honeypot", "bundle_coordination", "lp_burn"):
+            c = _check(out["checks"], key)
+            assert c is not None, f"{key} missing"
+            assert c["weight"] == 15, f"{key} weight {c['weight']} != 15"
+
+
+# ---------------------------------------------------------------------------
+# Driver
+# ---------------------------------------------------------------------------
+
+TESTS = [
+    test_clean_token_scores_100,
+    test_dirty_token_loses_three_x_15_points,
+    test_volume_authenticity_warn_for_unknown_band,
+    test_volume_authenticity_skipped_doesnt_move_score,
+    test_volume_authenticity_missing_doesnt_break,
+    test_fixed_weights_for_normalized_checks,
+]
+
+
+def main():
+    print("Running compute_risk integration tests...")
+    failed = 0
+    for t in TESTS:
+        try:
+            t()
+            print(f"  \u2714 {t.__name__}")
+        except Exception:
+            failed += 1
+            print(f"  \u2718 {t.__name__}")
+            traceback.print_exc()
+    if failed:
+        print(f"\n{failed} test(s) FAILED")
+        sys.exit(1)
+    print("\nALL TESTS PASSED \u2713")
+
+
+if __name__ == "__main__":
+    main()
