@@ -909,6 +909,18 @@ def scan_mint(mint: str, include_bundles: bool = False) -> Dict[str, Any]:
         except Exception as e:
             warnings.append(f"ceber: {e}")
 
+        # F4 — MEV Sandwich Index Score.
+        # Scans the first ~100 swaps on the mint for sandwich-attack
+        # patterns (attacker buy → victim buy → attacker sell within a
+        # tight slot window). Heavy early-tape sandwiching usually means
+        # the launch is being coordinated as a price-discovery game.
+        try:
+            from services.msis import analyze as analyze_msis, ENABLED as MSIS_ON
+            if MSIS_ON:
+                modifiers["msis"] = analyze_msis(mint)
+        except Exception as e:
+            warnings.append(f"msis: {e}")
+
         out["risk_modifiers"] = modifiers
         out["risk"] = compute_risk(out)
         return out

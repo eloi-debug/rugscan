@@ -286,6 +286,83 @@ def test_ceber_disabled_does_not_move_score():
     assert out["score"] == 100, out
 
 
+# --- F4 MSIS-specific integration ----------------------------------------
+
+def test_msis_fail_subtracts_penalty():
+    """MSIS alone, FAIL band (≥3 sandwich incidents) → -10."""
+    report = dict(CLEAN_REPORT)
+    report["risk_modifiers"] = {
+        "msis": {
+            "enabled": True, "ok": False, "band": "FAIL", "penalty": 10,
+            "details": {"incidents": 3, "txs_inspected": 100},
+        },
+    }
+    out = compute_risk(report)
+    assert out["base_score"] == 100, out
+    assert out["modifier_penalty"] == 10, out
+    assert out["score"] == 90, out
+    assert out["risk_modifiers"]["msis"]["band"] == "FAIL", out
+
+
+def test_msis_warn_subtracts_partial_penalty():
+    """MSIS WARN (≥1 incident) → -5."""
+    report = dict(CLEAN_REPORT)
+    report["risk_modifiers"] = {
+        "msis": {"enabled": True, "ok": False, "band": "WARN", "penalty": 5},
+    }
+    out = compute_risk(report)
+    assert out["score"] == 95, out
+    assert out["label"] == "Good", out
+
+
+def test_msis_skipped_does_not_move_score():
+    """no_helius_key / no_swaps_found / no_clean_swaps → penalty 0."""
+    report = dict(CLEAN_REPORT)
+    report["risk_modifiers"] = {
+        "msis": {
+            "enabled": True, "ok": True, "band": None,
+            "penalty": 0, "skipped_reason": "no_swaps_found",
+        },
+    }
+    out = compute_risk(report)
+    assert out["score"] == 100, out
+
+
+def test_msis_disabled_does_not_move_score():
+    report = dict(CLEAN_REPORT)
+    report["risk_modifiers"] = {
+        "msis": {
+            "enabled": False, "ok": True, "band": None,
+            "penalty": 0, "skipped_reason": "disabled",
+        },
+    }
+    out = compute_risk(report)
+    assert out["score"] == 100, out
+
+
+def test_bcvs_plus_ceber_plus_msis_penalties_stack():
+    """All three modifiers firing simultaneously stack additively.
+
+    BCVS FAIL (-15) + CEBER WARN (-7) + MSIS FAIL (-10) = -32 → base 100
+    becomes 68 (Warning tier). Confirms the registry handles 3 modifiers
+    at once and that MSIS plays nicely with both F1 and F2.
+    """
+    report = dict(CLEAN_REPORT)
+    report["risk_modifiers"] = {
+        "bcvs":  {"enabled": True, "ok": False, "band": "FAIL", "penalty": 15},
+        "ceber": {"enabled": True, "ok": False, "band": "WARN", "penalty": 7},
+        "msis":  {"enabled": True, "ok": False, "band": "FAIL", "penalty": 10},
+    }
+    out = compute_risk(report)
+    assert out["base_score"] == 100, out
+    assert out["modifier_penalty"] == 32, out
+    assert out["score"] == 68, out
+    assert out["label"] == "Warning", out
+    # All three payloads survive untouched.
+    for key in ("bcvs", "ceber", "msis"):
+        assert key in out["risk_modifiers"], (key, out["risk_modifiers"])
+
+
 TESTS = [
     test_clean_token_scores_100,
     test_dirty_token_loses_three_x_15_points,
@@ -304,6 +381,11 @@ TESTS = [
     test_ceber_skipped_does_not_move_score,
     test_bcvs_plus_ceber_penalties_stack,
     test_ceber_disabled_does_not_move_score,
+    test_msis_fail_subtracts_penalty,
+    test_msis_warn_subtracts_partial_penalty,
+    test_msis_skipped_does_not_move_score,
+    test_msis_disabled_does_not_move_score,
+    test_bcvs_plus_ceber_plus_msis_penalties_stack,
 ]
 
 

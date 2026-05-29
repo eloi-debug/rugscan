@@ -64,6 +64,9 @@ rugscan/
 │   │   ├── bundle_detector.py   F2 (PR-A): coordinated-buy detection.
 │   │   ├── pumpfun_velocity.py  F1: bonding-curve velocity score (BCVS).
 │   │   │                         Pump.fun mints only. Default OFF.
+│   │   ├── msis.py              F4: MEV sandwich index score (sandwich
+│   │   │                         pattern detection on early swap tape).
+│   │   │                         Default OFF.
 │   │   ├── ceber.py             F2: cluster early-buyer entity recurrence.
 │   │   │                         Own SQLite cache + read-only digest DB.
 │   │   │                         Default OFF.
@@ -196,6 +199,7 @@ key. This is enforced by `tests/test_score_integration.py`.
 | ------- | -------------------------------------- | ------------------------------ | ----------------------------- | ----------- |
 | `bcvs`  | Bonding Curve Velocity (F1)            | `services/pumpfun_velocity.py` | OFF (`BCVS_ENABLED=false`)    | 15          |
 | `ceber` | Cluster Early-Buyer Recurrence (F2)    | `services/ceber.py`            | OFF (`CEBER_ENABLED=false`)   | 15          |
+| `msis`  | MEV Sandwich Index Score (F4)          | `services/msis.py`             | OFF (`MSIS_ENABLED=false`)    | 10          |
 
 ### Modifier payload shape
 
@@ -222,6 +226,9 @@ key. This is enforced by `tests/test_score_integration.py`.
 - `no_signatures` / `no_block_times` — PDA exists but had no usable history
 - `insufficient_history`  — CEBER: not enough rugged-token cohorts ingested yet (cold start)
 - `no_buyers_found`       — CEBER: Helius returned no swap events for this mint
+- `no_helius_key`         — MSIS: `HELIUS_API_KEY` not set
+- `no_swaps_found`        — MSIS: Helius returned no swap txs for this mint
+- `no_clean_swaps`        — MSIS: tape contained only pool-rebalance / multi-router txs
 
 All skipped reasons yield `penalty: 0` — we never penalize a token because
 our infrastructure failed.
@@ -296,6 +303,18 @@ All env vars live in `backend/.env` (gitignored). Required ones are marked **req
 | `CEBER_CACHE_TTL_S`               | `3600`                 | In-process per-mint cache TTL                            |
 | `CEBER_DB_PATH`                   | `backend/data/ceber.db`| Owned SQLite file (gitignored)                           |
 | `DIGEST_DB_PATH`                  | _(unset)_              | Read-only path to digest SQLite. On the VM: `/home/agencyboldsights/scanners/digest/data/digest.db` |
+| **MEV Sandwich Index Score (F4, MSIS)** |              |                                                          |
+| `MSIS_ENABLED`                    | `false`                | Master switch                                            |
+| `MSIS_TX_WINDOW`                  | `100`                  | First-N swap txs scanned per mint (oldest first)          |
+| `MSIS_SLOT_WINDOW`                | `2`                    | Max slots between attacker buy + matching sell (≈2 = 800ms) |
+| `MSIS_MAX_GAP`                    | `4`                    | Max ordinal gap (events) between attacker buy + sell      |
+| `MSIS_FAIL_COUNT`                 | `3`                    | Sandwich incident count triggering FAIL                   |
+| `MSIS_WARN_COUNT`                 | `1`                    | Sandwich incident count triggering WARN                   |
+| `MSIS_PENALTY_FAIL`               | `10`                   | Score-point penalty on FAIL                               |
+| `MSIS_PENALTY_WARN`               | `5`                    | Score-point penalty on WARN                               |
+| `MSIS_POOL_MIN_HITS`              | `3`                    | Wallet appearing as mint counterparty in ≥N txs is treated as pool |
+| `MSIS_HTTP_TIMEOUT`               | `8`                    | Helius enhanced-tx timeout (seconds)                     |
+| `MSIS_CACHE_TTL_S`                | `3600`                 | In-process per-mint cache TTL                            |
 
 **Sanity check**: `curl http://127.0.0.1:8001/api/health` should print
 `{"status":"ok"}` with `alerts_enabled` reflecting the env.
@@ -321,6 +340,7 @@ GET  /api/scan/{mint}                              ← convenience GET
 POST /api/scan/bundles   { "mint": "<base58>" }    ← full scan w/ F2+F3
 POST /api/scan/pumpfun   { "mint": "<base58>" }    ← BCVS / F1 only (fast)
 POST /api/scan/ceber     { "mint": "<base58>" }    ← CEBER / F2 only (overlap query)
+POST /api/scan/msis      { "mint": "<base58>" }    ← MSIS / F4 only (sandwich tape)
 POST /api/admin/ceber/ingest?limit=N                ← admin: harvest rugged cohorts from digest
 GET  /api/bundles/{mint}                           ← bundle-detector only
 ```
