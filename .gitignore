@@ -28,6 +28,13 @@ dist/
 .next/
 .cache/
 
+# Runtime data (CEBER + future modifier-owned SQLite DBs)
+backend/data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
 # Logs
 *.log
 /var/log/

@@ -229,6 +229,63 @@ def test_modifier_non_dict_value_is_ignored():
     assert out["score"] == 100, out
 
 
+# --- F2 CEBER-specific integration ---------------------------------------
+
+def test_ceber_fail_subtracts_penalty():
+    """CEBER alone, FAIL band → -15."""
+    report = dict(CLEAN_REPORT)
+    report["risk_modifiers"] = {
+        "ceber": {"enabled": True, "ok": False, "band": "FAIL", "penalty": 15},
+    }
+    out = compute_risk(report)
+    assert out["base_score"] == 100, out
+    assert out["modifier_penalty"] == 15, out
+    assert out["score"] == 85, out
+    # CEBER payload must survive untouched into the response.
+    assert out["risk_modifiers"]["ceber"]["band"] == "FAIL", out
+
+
+def test_ceber_skipped_does_not_move_score():
+    """insufficient_history / no_buyers_found → penalty 0."""
+    report = dict(CLEAN_REPORT)
+    report["risk_modifiers"] = {
+        "ceber": {
+            "enabled": True, "ok": True, "band": None,
+            "penalty": 0, "skipped_reason": "insufficient_history",
+        },
+    }
+    out = compute_risk(report)
+    assert out["score"] == 100, out
+    assert out["modifier_penalty"] == 0, out
+
+
+def test_bcvs_plus_ceber_penalties_stack():
+    """BCVS FAIL (-15) + CEBER WARN (-7) → base 100 → score 78."""
+    report = dict(CLEAN_REPORT)
+    report["risk_modifiers"] = {
+        "bcvs":  {"enabled": True, "ok": False, "band": "FAIL", "penalty": 15},
+        "ceber": {"enabled": True, "ok": False, "band": "WARN", "penalty": 7},
+    }
+    out = compute_risk(report)
+    assert out["base_score"] == 100, out
+    assert out["modifier_penalty"] == 22, out
+    assert out["score"] == 78, out
+    # 78 is the Warning band (50-79).
+    assert out["label"] == "Warning", out
+
+
+def test_ceber_disabled_does_not_move_score():
+    report = dict(CLEAN_REPORT)
+    report["risk_modifiers"] = {
+        "ceber": {
+            "enabled": False, "ok": True, "band": None,
+            "penalty": 0, "skipped_reason": "disabled",
+        },
+    }
+    out = compute_risk(report)
+    assert out["score"] == 100, out
+
+
 TESTS = [
     test_clean_token_scores_100,
     test_dirty_token_loses_three_x_15_points,
@@ -243,6 +300,10 @@ TESTS = [
     test_modifier_cannot_drive_score_below_zero,
     test_modifier_garbage_penalty_is_ignored,
     test_modifier_non_dict_value_is_ignored,
+    test_ceber_fail_subtracts_penalty,
+    test_ceber_skipped_does_not_move_score,
+    test_bcvs_plus_ceber_penalties_stack,
+    test_ceber_disabled_does_not_move_score,
 ]
 
 

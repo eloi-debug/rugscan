@@ -898,6 +898,17 @@ def scan_mint(mint: str, include_bundles: bool = False) -> Dict[str, Any]:
         except Exception as e:
             warnings.append(f"bcvs: {e}")
 
+        # F2 — Cluster Early-Buyer Entity Recurrence.
+        # Compares the new mint's first-N buyer cohort against a local DB
+        # of rugged-token cohorts harvested from the digest service.
+        # Cold-starts as `insufficient_history` until ~25 rug cohorts exist.
+        try:
+            from services.ceber import analyze as analyze_ceber, ENABLED as CEBER_ON
+            if CEBER_ON:
+                modifiers["ceber"] = analyze_ceber(mint)
+        except Exception as e:
+            warnings.append(f"ceber: {e}")
+
         out["risk_modifiers"] = modifiers
         out["risk"] = compute_risk(out)
         return out

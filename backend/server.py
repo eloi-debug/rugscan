@@ -222,6 +222,51 @@ def scan_pumpfun(req: ScanRequest) -> Dict[str, Any]:
     return result
 
 
+@app.post("/api/scan/ceber")
+def scan_ceber(req: ScanRequest) -> Dict[str, Any]:
+    """Cluster Early-Buyer Entity Recurrence analysis (CEBER / F2).
+
+    Standalone endpoint that mirrors /api/scan/pumpfun — returns the CEBER
+    modifier's full payload for a single mint. Useful for triage tooling
+    that wants the overlap reasoning without running a full /api/scan.
+
+    With CEBER_ENABLED=false the call returns {enabled: false, penalty: 0,
+    skipped_reason: 'disabled'} — same shape as BCVS in its off state.
+    """
+    mint = _validate_mint(req.mint_address)
+    log.info("ceber request mint=%s", mint)
+    t0 = time.time()
+    try:
+        from services.ceber import analyze
+        result = analyze(mint)
+    except Exception as exc:
+        log.exception("ceber failed for %s: %s", mint, exc)
+        raise HTTPException(status_code=500, detail=f"CEBER failed: {exc}")
+    result["mint"] = mint
+    result["elapsed_ms"] = int((time.time() - t0) * 1000)
+    return result
+
+
+@app.post("/api/admin/ceber/ingest")
+def admin_ceber_ingest(limit: int = 50) -> Dict[str, Any]:
+    """Admin: walk digest's rugged-token list and record each token's
+    early-buyer cohort into the CEBER local DB.
+
+    Intended to be hit by a cron / systemd timer on the VM every hour or
+    so. Returns a count summary so the caller can log progress.
+
+    Limited to ``limit`` tokens per call (default 50) to bound Helius
+    spend on a single sweep.
+    """
+    log.info("ceber.ingest request limit=%d", limit)
+    try:
+        from services.ceber import ingest_rugged_cohorts
+        return ingest_rugged_cohorts(limit=limit)
+    except Exception as exc:
+        log.exception("ceber.ingest failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"CEBER ingest failed: {exc}")
+
+
 @app.get("/api/bundles/{mint}")
 def bundles_only(mint: str) -> Dict[str, Any]:
     """
