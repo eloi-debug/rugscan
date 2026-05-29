@@ -31,14 +31,15 @@ file in this repo, read this one.**
 1. [What's in the repo](#whats-in-the-repo)
 2. [Architecture & data flow](#architecture--data-flow)
 3. [Score model (after PR #12)](#score-model-after-pr-12)
-4. [Environment variables](#environment-variables)
-5. [API reference](#api-reference)
-6. [Common tasks (cookbook)](#common-tasks-cookbook)
-7. [Tests](#tests)
-8. [Deploy (VM)](#deploy-vm)
-9. [Cross-repo wiring](#cross-repo-wiring)
-10. [Rules of engagement (for agents)](#rules-of-engagement-for-agents)
-11. [Common pitfalls](#common-pitfalls)
+4. [Risk modifiers (F1+)](#risk-modifiers-f1)
+5. [Environment variables](#environment-variables)
+6. [API reference](#api-reference)
+7. [Common tasks (cookbook)](#common-tasks-cookbook)
+8. [Tests](#tests)
+9. [Deploy (VM)](#deploy-vm)
+10. [Cross-repo wiring](#cross-repo-wiring)
+11. [Rules of engagement (for agents)](#rules-of-engagement-for-agents)
+12. [Common pitfalls](#common-pitfalls)
 
 ---
 
@@ -57,9 +58,12 @@ rugscan/
 │   ├── scripts/                 One-off CLI helpers
 │   ├── services/
 │   │   ├── scanner.py           Score aggregator. Calls every check, returns
-│   │   │                         the final {score, tier, checks[]} payload.
+│   │   │                         the final {score, tier, checks[],
+│   │   │                         risk_modifiers{}} payload.
 │   │   ├── volume_authenticity.py  F3: wash-trade detector (5 sub-scores).
 │   │   ├── bundle_detector.py   F2 (PR-A): coordinated-buy detection.
+│   │   ├── pumpfun_velocity.py  F1: bonding-curve velocity score (BCVS).
+│   │   │                         Pump.fun mints only. Default OFF.
 │   │   ├── honeypot.py          Sell-simulation against Jupiter quote API.
 │   │   ├── liquidity_watcher.py LP burn/lock state.
 │   │   ├── fib_analyzer.py      Fibonacci retracement levels (positions UI).
@@ -125,6 +129,13 @@ Tiers:
 - `Warning`— 50 ≤ score < 80
 - `Danger` — score < 50
 
+**`score` vs `base_score`.** As of F1 the response also carries a
+`base_score` (= legacy score from `checks[]` alone) and a `modifier_penalty`
+(sum of penalties from `risk_modifiers`). The displayed `score` is
+`max(0, base_score - modifier_penalty)`. When every modifier is disabled or
+returns penalty 0, `score == base_score` and the response is identical to
+the legacy contract.
+
 ### Volume Authenticity (F3) band mapping
 
 `services/volume_authenticity.py` returns a `band` and a 0-100 `score`. Scanner
@@ -164,6 +175,65 @@ VA payload shape (returned inside `/api/scan/bundles` response):
 
 ---
 
+## Risk modifiers (F1+)
+
+Risk modifiers are a parallel mechanism to the `checks[]` array. They
+represent failure modes the legacy checks can't see (e.g. pre-DEX bonding
+curve behaviour, cross-token wallet reputation, MEV signatures). Each
+modifier returns a penalty in *score points* (0–100 scale), which is
+subtracted from `base_score`.
+
+**Invariant:** with every modifier disabled (the default), the response is
+byte-identical to the legacy contract except for an empty `risk_modifiers`
+key. This is enforced by `tests/test_score_integration.py`.
+
+### Currently implemented
+
+| Key    | Feature                       | Repo entry  | Default state | Max penalty |
+| ------ | ----------------------------- | ----------- | ------------- | ----------- |
+| `bcvs` | Bonding Curve Velocity (F1)   | `services/pumpfun_velocity.py` | OFF (`BCVS_ENABLED=false`) | 15 |
+
+### Modifier payload shape
+
+```json
+{
+  "enabled": true,
+  "ok": true,
+  "is_pumpfun": true,
+  "band": "pass|warn|fail|skipped",
+  "penalty": 0,
+  "skipped_reason": null,
+  "details": { /* feature-specific */ }
+}
+```
+
+`skipped_reason` is one of:
+
+- `disabled`        — env switch is off
+- `not_pumpfun`     — BCVS: bonding-curve PDA doesn't exist for this mint
+- `not_migrated`    — BCVS: still on the curve, no graduation data yet
+- `no_pda_lib`      — BCVS: `solders` not installed (sandbox / dev env)
+- `bad_mint`        — mint address failed validation
+- `rpc_error:*`     — transient RPC failure; will retry next scan
+- `no_signatures` / `no_block_times` — PDA exists but had no usable history
+
+All skipped reasons yield `penalty: 0` — we never penalize a token because
+our infrastructure failed.
+
+### Adding a new modifier (recipe)
+
+1. Create `backend/services/<feature>.py` with an `analyze(mint) -> dict`
+   returning the payload shape above.
+2. Add an `<FEATURE>_ENABLED` env var, defaulted to `false`.
+3. In `services/scanner.py::scan_mint`, splice a try/except block alongside
+   the existing BCVS call.
+4. Add modifier-shape assertions to `tests/test_score_integration.py`.
+5. Expose a standalone endpoint at `/api/scan/<feature>` so solscanner can
+   call it independently of the full scan.
+6. Add the row to the table above and an entry to the env-var table below.
+
+---
+
 ## Environment variables
 
 All env vars live in `backend/.env` (gitignored). Required ones are marked **req**.
@@ -194,6 +264,18 @@ All env vars live in `backend/.env` (gitignored). Required ones are marked **req
 | `VOLAUTH_SAMPLE_LIMIT`            | `200`                  | Max swaps to inspect                                     |
 | `VOLAUTH_MIN_INSPECTED`           | `40`                   | Below this → `confidence: low`                           |
 | `VOLAUTH_RPC_TIMEOUT`             | `10`                   | Seconds before VA gives up on RPC                        |
+| **Bonding Curve Velocity (F1, BCVS)** |                    |                                                          |
+| `BCVS_ENABLED`                    | `false`                | Master switch                                            |
+| `BCVS_CACHE_TTL_SECONDS`          | `86400`                | Bonding-curve data is immutable post-migration           |
+| `BCVS_MAX_SIGS`                   | `1000`                 | Pagination ceiling on `getSignaturesForAddress`          |
+| `BCVS_RPC_TIMEOUT`                | `12`                   | Seconds before BCVS gives up on RPC                      |
+| `BCVS_FAST_SEC`                   | `30`                   | `time_to_grad` below this is “fast”                      |
+| `BCVS_SLOW_SEC`                   | `300`                  | `time_to_grad` below this is “median”                    |
+| `BCVS_THIN_STEPS`                 | `100`                  | `steps_to_grad` below this is “thin”                     |
+| `BCVS_MID_STEPS`                  | `300`                  | `steps_to_grad` below this is “median”                   |
+| `BCVS_PENALTY_FAIL`               | `15`                   | Score-point penalty on FAIL                              |
+| `BCVS_PENALTY_WARN`               | `7`                    | Score-point penalty on WARN                              |
+| `PUMPFUN_PROGRAM_ID`              | canonical Pump.fun     | Override only for forks                                  |
 
 **Sanity check**: `curl http://127.0.0.1:8001/api/health` should print
 `{"status":"ok"}` with `alerts_enabled` reflecting the env.
@@ -217,8 +299,13 @@ GET /api/health
 POST /api/scan           { "mint": "<base58>" }
 GET  /api/scan/{mint}                              ← convenience GET
 POST /api/scan/bundles   { "mint": "<base58>" }    ← full scan w/ F2+F3
+POST /api/scan/pumpfun   { "mint": "<base58>" }    ← BCVS / F1 only (fast)
 GET  /api/bundles/{mint}                           ← bundle-detector only
 ```
+
+`/api/scan/pumpfun` returns the BCVS modifier payload (see [Risk modifiers](#risk-modifiers-f1)). It is safe to call with `BCVS_ENABLED=false` — the
+response will simply have `enabled: false, penalty: 0, skipped_reason:
+"disabled"`.
 
 `POST /api/scan/bundles` is the canonical endpoint used by solscanner. Response:
 

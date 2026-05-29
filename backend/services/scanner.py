@@ -725,15 +725,41 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
             earned += c.weight
         elif c.status == "warn":
             earned += int(c.weight * 0.5)
-    pct = int(round((earned / max_score) * 100)) if max_score else 0
-    pct = max(0, min(100, pct))
+    base_pct = int(round((earned / max_score) * 100)) if max_score else 0
+    base_pct = max(0, min(100, base_pct))
+
+    # ------------------------------------------------------------------
+    # Risk modifiers (F1/F2/F4). Each modifier subtracts `penalty` points
+    # from the base 0-100 score. Modifiers never raise the score — they
+    # only express new failure modes the legacy `checks` array can't see.
+    #
+    # When every modifier is disabled or returns penalty=0, `pct ==
+    # base_pct` and the response is byte-identical to the legacy shape
+    # except for the (empty-defaulted) `risk_modifiers` key. This is the
+    # invariant tested in test_score_integration.py.
+    # ------------------------------------------------------------------
+    modifiers: Dict[str, Any] = report.get("risk_modifiers") or {}
+    total_penalty = 0
+    for name, mod in modifiers.items():
+        if not isinstance(mod, dict):
+            continue
+        p = mod.get("penalty") or 0
+        try:
+            total_penalty += int(p)
+        except (TypeError, ValueError):
+            log.warning("risk_modifier %s has non-int penalty: %r", name, p)
+
+    pct = max(0, min(100, base_pct - total_penalty))
     label = "Good" if pct >= 80 else "Warning" if pct >= 50 else "Danger"
     return {
         "score": pct,
+        "base_score": base_pct,
+        "modifier_penalty": total_penalty,
         "max_score": 100,
         "label": label,
         "top_holders_pct": round(top_pct, 2) if top_pct is not None else None,
         "checks": [asdict(c) for c in checks],
+        "risk_modifiers": modifiers,
     }
 
 # ---------------------------------------------------------------------------
@@ -857,5 +883,21 @@ def scan_mint(mint: str, include_bundles: bool = False) -> Dict[str, Any]:
                 warnings.append(f"bundles: {e}")
                 out["bundles"] = None
 
+        # --------------------------------------------------------------
+        # Risk modifiers (F1/F2/F4). Each modifier is fail-soft and gated
+        # by its own env var (e.g. BCVS_ENABLED). When all are disabled
+        # this block is a no-op except for an empty `risk_modifiers` key.
+        # --------------------------------------------------------------
+        modifiers: Dict[str, Any] = {}
+
+        # F1 — Bonding Curve Velocity Score (Pump.fun only).
+        try:
+            from services.pumpfun_velocity import analyze as analyze_bcvs, ENABLED as BCVS_ON
+            if BCVS_ON:
+                modifiers["bcvs"] = analyze_bcvs(mint)
+        except Exception as e:
+            warnings.append(f"bcvs: {e}")
+
+        out["risk_modifiers"] = modifiers
         out["risk"] = compute_risk(out)
         return out

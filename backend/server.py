@@ -197,6 +197,31 @@ def scan_with_bundles(req: ScanRequest) -> Dict[str, Any]:
     return report
 
 
+@app.post("/api/scan/pumpfun")
+def scan_pumpfun(req: ScanRequest) -> Dict[str, Any]:
+    """Bonding-curve velocity analysis (BCVS / F1).
+
+    Returns the BCVS module's full result dict. The endpoint is callable
+    independently so solscanner can ask just for the velocity score without
+    paying for a full scan.
+
+    With BCVS_ENABLED=false the call still succeeds — it just returns
+    {enabled: false, penalty: 0, skipped_reason: "disabled"}.
+    """
+    mint = _validate_mint(req.mint_address)
+    log.info("pumpfun-velocity request mint=%s", mint)
+    t0 = time.time()
+    try:
+        from services.pumpfun_velocity import analyze
+        result = analyze(mint)
+    except Exception as exc:
+        log.exception("pumpfun_velocity failed for %s: %s", mint, exc)
+        raise HTTPException(status_code=500, detail=f"BCVS failed: {exc}")
+    result["mint"] = mint
+    result["elapsed_ms"] = int((time.time() - t0) * 1000)
+    return result
+
+
 @app.get("/api/bundles/{mint}")
 def bundles_only(mint: str) -> Dict[str, Any]:
     """
