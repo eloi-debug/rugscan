@@ -8,7 +8,7 @@ hand; **solscanner** calls the same `/api/scan/bundles` endpoint on every new pa
 
 ```
                               ┌──────────────────────────┐
-   Manual scan ──HTTP──▶      │  rugscan FastAPI (8001)  │
+   Manual scan ──HTTP──▶      │  rugscan FastAPI (8000)  │
    solscanner   ──HTTP──▶     │   backend/server.py      │
                               │   backend/services/*.py  │
                               └─────────┬────────────────┘
@@ -94,7 +94,7 @@ rugscan/
 
 ## Architecture & data flow
 
-1. **Entry point**: `backend/server.py` (FastAPI, port 8001).
+1. **Entry point**: `backend/server.py` (FastAPI, port 8000).
 2. A scan request hits `/api/scan/bundles` with `{mint}`.
 3. `services/scanner.py::scan_token()` runs the checks (some sequentially, some
    in `asyncio.gather`). Each check returns a dict with `status` (`pass` / `warn`
@@ -316,14 +316,14 @@ All env vars live in `backend/.env` (gitignored). Required ones are marked **req
 | `MSIS_HTTP_TIMEOUT`               | `8`                    | Helius enhanced-tx timeout (seconds)                     |
 | `MSIS_CACHE_TTL_S`                | `3600`                 | In-process per-mint cache TTL                            |
 
-**Sanity check**: `curl http://127.0.0.1:8001/api/health` should print
+**Sanity check**: `curl http://127.0.0.1:8000/api/health` should print
 `{"status":"ok"}` with `alerts_enabled` reflecting the env.
 
 ---
 
 ## API reference
 
-Base URL on the VM: `http://127.0.0.1:8001` (Caddy proxies it publicly).
+Base URL on the VM: `http://127.0.0.1:8000` (Caddy proxies it publicly).
 
 ### Health
 
@@ -400,18 +400,27 @@ POST /api/telegram/callback   ← webhook for inline-button presses (snooze etc.
 
 ### 1. Run the backend locally
 
+`requirements.txt` lives inside `backend/` — install it from the repo root
+so the venv lives alongside it (matches the layout on the VM).
+
 ```bash
+cd ~/rugscan
+python3 -m venv venv
+source venv/bin/activate
+pip install -r backend/requirements.txt
+cp backend/.env.example backend/.env   # then fill in HELIUS_API_KEY
 cd backend
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env   # then fill in HELIUS_API_KEY
-uvicorn server:app --host 0.0.0.0 --port 8001 --reload
+uvicorn server:app --host 0.0.0.0 --port 8000 --reload
 ```
+
+The `__main__` block in `server.py` defaults to `port=8000` and binds to
+`127.0.0.1`, so `python backend/server.py` is also valid for a quick test
+(no `--reload`, localhost-only).
 
 ### 2. Scan a token from the CLI
 
 ```bash
-curl -s -X POST http://127.0.0.1:8001/api/scan/bundles \
+curl -s -X POST http://127.0.0.1:8000/api/scan/bundles \
   -H 'Content-Type: application/json' \
   -d '{"mint":"So11111111111111111111111111111111111111112"}' | jq .
 ```
@@ -438,7 +447,7 @@ samples.
 ### 5. Mute a noisy token
 
 ```bash
-curl -X POST http://127.0.0.1:8001/api/alerts/mute \
+curl -X POST http://127.0.0.1:8000/api/alerts/mute \
   -H 'Content-Type: application/json' \
   -d '{"mint":"<mint>"}'   # forever — omit until_iso
 ```
@@ -446,7 +455,7 @@ curl -X POST http://127.0.0.1:8001/api/alerts/mute \
 ### 6. Force a positions-loop tick (debugging exit alerts)
 
 ```bash
-curl -X POST http://127.0.0.1:8001/api/positions/_diag/tick
+curl -X POST http://127.0.0.1:8000/api/positions/_diag/tick
 ```
 
 ### 7. Re-run only the score integration test
@@ -485,19 +494,34 @@ Top-level `backend_test.py` is a live smoke test — it expects a running server
 ## Deploy (VM)
 
 The production deployment lives on the GCP VM `solana-scanner` as user
-`agencyboldsights`.
+`agencyboldsights`. The service uses **systemctl, not pm2**. The Python
+venv lives at `~/rugscan/venv` and `requirements.txt` is inside
+`backend/`.
 
 ```bash
 # SSH then:
 cd ~/rugscan
 git pull
+source venv/bin/activate
+pip install -r backend/requirements.txt   # only when deps changed
 sudo systemctl restart rugscan
 sudo journalctl -u rugscan -f --since '5 min ago'
 ```
 
 - systemd unit: `/etc/systemd/system/rugscan.service`
-- Caddy reverse-proxies `https://rugscan.<domain>` → `127.0.0.1:8001`
+- Caddy reverse-proxies `https://rugscan.<domain>` → `127.0.0.1:8000`
 - Logs: `journalctl -u rugscan`
+
+### Bootstrap CEBER history (one-off after enabling F2)
+
+CEBER needs a backfill of rugged-cohort wallets before it can score
+anything — otherwise every scan returns `insufficient_history`. Run
+this once after first enabling `CEBER_ENABLED=true`, then schedule it
+hourly via cron:
+
+```bash
+curl -sS -X POST "http://127.0.0.1:8000/api/admin/ceber/ingest?limit=200"
+```
 
 ---
 
