@@ -247,6 +247,32 @@ def scan_ceber(req: ScanRequest) -> Dict[str, Any]:
     return result
 
 
+@app.post("/api/scan/msis")
+def scan_msis(req: ScanRequest) -> Dict[str, Any]:
+    """MEV Sandwich Index Score (MSIS / F4).
+
+    Standalone endpoint mirroring /api/scan/ceber — returns the MSIS
+    modifier's full payload for a single mint without running the rest
+    of the scan pipeline. Useful for ad-hoc triage when you only want
+    to know whether a token's early tape was sandwich-heavy.
+
+    With MSIS_ENABLED=false the call returns {enabled: false, penalty: 0,
+    skipped_reason: 'disabled'}.
+    """
+    mint = _validate_mint(req.mint_address)
+    log.info("msis request mint=%s", mint)
+    t0 = time.time()
+    try:
+        from services.msis import analyze
+        result = analyze(mint)
+    except Exception as exc:
+        log.exception("msis failed for %s: %s", mint, exc)
+        raise HTTPException(status_code=500, detail=f"MSIS failed: {exc}")
+    result["mint"] = mint
+    result["elapsed_ms"] = int((time.time() - t0) * 1000)
+    return result
+
+
 @app.post("/api/admin/ceber/ingest")
 def admin_ceber_ingest(limit: int = 50) -> Dict[str, Any]:
     """Admin: walk digest's rugged-token list and record each token's
