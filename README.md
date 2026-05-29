@@ -1,0 +1,434 @@
+# RugScan
+
+A Solana token risk scanner. Given a mint address it runs ~10 on-chain and market
+checks (authorities, holders, liquidity, honeypot, bundle/coordination, wash-trade,
+metadata, deployer), returns a single 0-145 score with a tier (Good / Warning /
+Danger), and exposes the result via HTTP. A React frontend lets you scan tokens by
+hand; **solscanner** calls the same `/api/scan/bundles` endpoint on every new pair.
+
+```
+                              ┌──────────────────────────┐
+   Manual scan ──HTTP──▶      │  rugscan FastAPI (8001)  │
+   solscanner   ──HTTP──▶     │   backend/server.py      │
+                              │   backend/services/*.py  │
+                              └─────────┬────────────────┘
+                                        │
+                       Helius RPC  ◀────┼────▶  DexScreener / Jupiter
+                                        │
+                              ┌─────────▼────────┐
+                              │ score (0-145)    │
+                              │ + per-check JSON │
+                              └──────────────────┘
+```
+
+This README is the single source of truth for the repo. **If you only read one
+file in this repo, read this one.**
+
+---
+
+## Table of contents
+
+1. [What's in the repo](#whats-in-the-repo)
+2. [Architecture & data flow](#architecture--data-flow)
+3. [Score model (after PR #12)](#score-model-after-pr-12)
+4. [Environment variables](#environment-variables)
+5. [API reference](#api-reference)
+6. [Common tasks (cookbook)](#common-tasks-cookbook)
+7. [Tests](#tests)
+8. [Deploy (VM)](#deploy-vm)
+9. [Cross-repo wiring](#cross-repo-wiring)
+10. [Rules of engagement (for agents)](#rules-of-engagement-for-agents)
+11. [Common pitfalls](#common-pitfalls)
+
+---
+
+## What's in the repo
+
+```
+rugscan/
+├── README.md                    ← you are here
+├── design_guidelines.md         Visual design notes for the frontend
+├── backend_test.py              Top-level smoke test (runs against a live server)
+├── test_core.py                 Pure-function unit tests
+├── backend/
+│   ├── server.py                FastAPI app, all HTTP routes live here
+│   ├── requirements.txt         Python deps (fastapi, httpx, solders, …)
+│   ├── data/                    Local SQLite DBs (positions, alerts log)
+│   ├── scripts/                 One-off CLI helpers
+│   ├── services/
+│   │   ├── scanner.py           Score aggregator. Calls every check, returns
+│   │   │                         the final {score, tier, checks[]} payload.
+│   │   ├── volume_authenticity.py  F3: wash-trade detector (5 sub-scores).
+│   │   ├── bundle_detector.py   F2 (PR-A): coordinated-buy detection.
+│   │   ├── honeypot.py          Sell-simulation against Jupiter quote API.
+│   │   ├── liquidity_watcher.py LP burn/lock state.
+│   │   ├── fib_analyzer.py      Fibonacci retracement levels (positions UI).
+│   │   ├── alert_dispatcher.py  Telegram sender (watchlist + exits channels).
+│   │   ├── alert_log.py         Persists every sent alert.
+│   │   ├── position_tracker.py  Background loop: polls live positions, fires
+│   │   │                         T5/T10/T15/backstop exit alerts.
+│   │   └── positions_db.py      SQLite layer for /api/positions.
+│   └── tests/
+│       ├── test_alerts.py
+│       ├── test_honeypot.py
+│       ├── test_positions.py
+│       ├── test_volume_authenticity.py    F3 unit tests
+│       └── test_score_integration.py      PR #12 score-shape contract test
+└── frontend/                    React 18 + Tailwind + Radix + framer-motion
+    ├── package.json
+    ├── tailwind.config.js
+    └── src/                     UI: scan form, results card, positions panel
+```
+
+---
+
+## Architecture & data flow
+
+1. **Entry point**: `backend/server.py` (FastAPI, port 8001).
+2. A scan request hits `/api/scan/bundles` with `{mint}`.
+3. `services/scanner.py::scan_token()` runs the checks (some sequentially, some
+   in `asyncio.gather`). Each check returns a dict with `status` (`pass` / `warn`
+   / `fail`) and a `details` blob.
+4. `scanner.py` applies the fixed weights table (see below) → `score`, `tier`.
+5. Response JSON ships back to the caller. Solscanner reads `score`, `tier`,
+   `volume_authenticity.band`, and `bundle_detector.cluster_count` to decide
+   whether to forward the alert to Telegram.
+
+The positions loop (`position_tracker.py`) is a separate background task started
+on FastAPI startup. It only runs if `EXITS_ENABLED=true`.
+
+---
+
+## Score model (after PR #12)
+
+**Weights are fixed.** Do not reintroduce per-token variable weights — that bug
+was killed in PR #12 (commit `204c963`) because it made the score impossible to
+reason about.
+
+| Check                       | Weight | pass / warn / fail |
+| --------------------------- | ------ | ------------------ |
+| Mint Authority Revoked      | 20     | 20 / —   / 0       |
+| Freeze Authority Revoked    | 15     | 15 / —   / 0       |
+| Top Holders Healthy         | 15     | 15 / 7   / 0       |
+| Has DEX Liquidity           | 15     | 15 / 7   / 0       |
+| Volume Authenticity (F3)    | 15     | 15 / 7   / 0       |
+| Bundle / Coordination (F2)  | 15     | 15 / 7   / 0       |
+| Liquidity Burn / Lock       | 15     | 15 / 7   / 0       |
+| Honeypot Check              | 15     | 15 / 7   / 0       |
+| Metadata Immutable          | 10     | 10 / —   / 0       |
+| Deployer Reputation         | 5      | 5  / 2   / 0       |
+| **Max total**               | **145**|                    |
+
+Tiers:
+
+- `Good`   — score ≥ 80
+- `Warning`— 50 ≤ score < 80
+- `Danger` — score < 50
+
+### Volume Authenticity (F3) band mapping
+
+`services/volume_authenticity.py` returns a `band` and a 0-100 `score`. Scanner
+collapses it to the standard pass/warn/fail:
+
+| band            | scanner status |
+| --------------- | -------------- |
+| `organic`       | pass (15)      |
+| `suspicious`    | warn (7)       |
+| `unknown`       | warn (7)       |
+| `likely_wash`   | fail (0)       |
+
+VA payload shape (returned inside `/api/scan/bundles` response):
+
+```json
+{
+  "ok": true,
+  "confidence": "high|low|unavailable",
+  "skipped_reason": null,
+  "score": 47,
+  "band": "organic|suspicious|likely_wash|unknown",
+  "sub_scores": [
+    {"name": "buy_sell_symmetry",    "score": 94, "weight": 0.20, "skipped": false},
+    {"name": "tx_size_dispersion",   "score": 60, "weight": 0.20, "skipped": false},
+    {"name": "wallet_concentration", "score": 30, "weight": 0.25, "skipped": false},
+    {"name": "time_clustering",      "score": 55, "weight": 0.20, "skipped": false},
+    {"name": "volume_liquidity_ratio","score": 40,"weight": 0.15, "skipped": false}
+  ],
+  "sample": {
+    "swaps_inspected": 200,
+    "unique_signers":  135,
+    "total_sol":       12.4,
+    "pair_address":    "…"
+  }
+}
+```
+
+---
+
+## Environment variables
+
+All env vars live in `backend/.env` (gitignored). Required ones are marked **req**.
+
+| Variable                          | Default                | Purpose                                                  |
+| --------------------------------- | ---------------------- | -------------------------------------------------------- |
+| `HELIUS_API_KEY` **req**          | —                      | Helius RPC + enhanced-tx API key                         |
+| `SOLANA_RPC_URL`                  | Helius public          | Override the RPC endpoint                                |
+| `CORS_ORIGINS`                    | `*`                    | Comma-separated origins for the frontend                 |
+| `CACHE_TTL_SECONDS`               | `60`                   | TTL on the basic scan cache                              |
+| `BUNDLE_CACHE_TTL_SECONDS`        | `300`                  | TTL on the bundle/coordination cache                     |
+| `DEXSCREENER_BASE`                | dexscreener.com        | DexScreener API base                                     |
+| **Alerts (watchlist channel)**    |                        |                                                          |
+| `ALERTS_ENABLED`                  | `false`                | Master switch for watchlist alerts                       |
+| `WATCHLIST_BOT_TOKEN`             | —                      | Telegram bot token for watchlist alerts                  |
+| `WATCHLIST_CHAT_ID`               | —                      | Telegram chat ID for watchlist alerts                    |
+| `WATCHLIST_ALERT_COOLDOWN_SECONDS`| `3600`                 | Per-mint dedupe window                                   |
+| **Exit alerts (positions loop)**  |                        |                                                          |
+| `EXITS_ENABLED`                   | `false`                | Master switch for the positions loop + exit alerts       |
+| `EXITS_BOT_TOKEN`                 | —                      | Telegram bot token for exits                             |
+| `EXITS_CHAT_ID`                   | —                      | Telegram chat ID for exits                               |
+| `POSITION_POLL_INTERVAL_SEC`      | `30`                   | How often the positions loop wakes up                    |
+| `EXIT_BACKSTOP_PCT`               | `-25`                  | Hard stop-loss (% from entry)                            |
+| `EXIT_CONSOLIDATION_WINDOW_SEC`   | `900`                  | Window for T5/T10/T15 consolidation                      |
+| `DEFAULT_FEES_BUFFER_PCT`         | `2`                    | Reserved % to cover swap fees in PnL math                |
+| `REENTRY_GUARD_HOURS`             | `6`                    | Block re-opening the same mint within N hours            |
+| **Volume Authenticity (F3)**      |                        |                                                          |
+| `VOLAUTH_SAMPLE_LIMIT`            | `200`                  | Max swaps to inspect                                     |
+| `VOLAUTH_MIN_INSPECTED`           | `40`                   | Below this → `confidence: low`                           |
+| `VOLAUTH_RPC_TIMEOUT`             | `10`                   | Seconds before VA gives up on RPC                        |
+
+**Sanity check**: `curl http://127.0.0.1:8001/api/health` should print
+`{"status":"ok"}` with `alerts_enabled` reflecting the env.
+
+---
+
+## API reference
+
+Base URL on the VM: `http://127.0.0.1:8001` (Caddy proxies it publicly).
+
+### Health
+
+```
+GET /api/health
+→ {"status":"ok","alerts_enabled":bool,"exits_enabled":bool,"positions_loop":bool}
+```
+
+### Scan
+
+```
+POST /api/scan           { "mint": "<base58>" }
+GET  /api/scan/{mint}                              ← convenience GET
+POST /api/scan/bundles   { "mint": "<base58>" }    ← full scan w/ F2+F3
+GET  /api/bundles/{mint}                           ← bundle-detector only
+```
+
+`POST /api/scan/bundles` is the canonical endpoint used by solscanner. Response:
+
+```json
+{
+  "mint": "…",
+  "score": 92,
+  "tier": "Good",
+  "checks": [ {"name":"…","status":"pass|warn|fail","weight":15,"awarded":15,"details":{…}}, … ],
+  "volume_authenticity": { /* see VA payload above */ },
+  "bundle_detector":     { "cluster_count": 3, "largest_cluster": 7, … }
+}
+```
+
+### Watchlist (manual UI)
+
+```
+GET    /api/watchlist
+POST   /api/watchlist        { mint, label? }
+DELETE /api/watchlist/{mint}
+```
+
+### Alerts
+
+```
+POST /api/alerts/snooze   { mint, minutes }
+POST /api/alerts/mute     { mint, until_iso? }     ← omit until_iso for forever
+GET  /api/alerts/log?limit=100
+```
+
+### Positions
+
+```
+GET  /api/positions
+GET  /api/positions/{position_id}
+POST /api/positions                           { mint, entry_price, size_sol, … }
+POST /api/positions/{position_id}/close       { reason?, exit_price? }
+POST /api/positions/_diag/tick                ← force one positions-loop iteration
+```
+
+### Telegram callbacks
+
+```
+POST /api/telegram/callback   ← webhook for inline-button presses (snooze etc.)
+```
+
+---
+
+## Common tasks (cookbook)
+
+### 1. Run the backend locally
+
+```bash
+cd backend
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env   # then fill in HELIUS_API_KEY
+uvicorn server:app --host 0.0.0.0 --port 8001 --reload
+```
+
+### 2. Scan a token from the CLI
+
+```bash
+curl -s -X POST http://127.0.0.1:8001/api/scan/bundles \
+  -H 'Content-Type: application/json' \
+  -d '{"mint":"So11111111111111111111111111111111111111112"}' | jq .
+```
+
+### 3. Add a new check to the score
+
+1. Create `backend/services/<my_check>.py` with an async `run(mint, ctx) -> dict`
+   returning `{"status": "pass|warn|fail", "details": {…}}`.
+2. In `services/scanner.py`, add a row to the **fixed weights table** at the top
+   of the file. Pick a weight that keeps the max total sensible (5/10/15/20).
+3. Call `await my_check.run(mint, ctx)` inside `scan_token()`, append the result
+   to `checks`.
+4. Update `test_score_integration.py` to assert the new check appears with the
+   expected weight when given a known fixture.
+5. Update the table in this README under **Score model**.
+
+### 4. Tune Volume Authenticity sensitivity
+
+Cheapest knob is `VOLAUTH_SAMPLE_LIMIT` (more swaps = higher confidence, more
+RPC cost). Do **not** rewrite the band thresholds without writing a fixture in
+`test_volume_authenticity.py` first — the bands are tuned against real wash-trade
+samples.
+
+### 5. Mute a noisy token
+
+```bash
+curl -X POST http://127.0.0.1:8001/api/alerts/mute \
+  -H 'Content-Type: application/json' \
+  -d '{"mint":"<mint>"}'   # forever — omit until_iso
+```
+
+### 6. Force a positions-loop tick (debugging exit alerts)
+
+```bash
+curl -X POST http://127.0.0.1:8001/api/positions/_diag/tick
+```
+
+### 7. Re-run only the score integration test
+
+```bash
+cd backend && python -m pytest tests/test_score_integration.py -v
+```
+
+### 8. Build the frontend
+
+```bash
+cd frontend && yarn install && yarn build
+# served by Caddy from frontend/build/ in production
+```
+
+---
+
+## Tests
+
+```bash
+cd backend && python -m pytest -v
+```
+
+Key test files:
+
+- `tests/test_score_integration.py` — guards the score shape, max total, and tier
+  cutoffs. **If you change any weight, this file must change too.**
+- `tests/test_volume_authenticity.py` — F3 sub-score math on fixtures.
+- `tests/test_honeypot.py` — honeypot simulator against mocked Jupiter responses.
+- `tests/test_positions.py` — positions DB + exit logic.
+
+Top-level `backend_test.py` is a live smoke test — it expects a running server.
+
+---
+
+## Deploy (VM)
+
+The production deployment lives on the GCP VM `solana-scanner` as user
+`agencyboldsights`.
+
+```bash
+# SSH then:
+cd ~/rugscan
+git pull
+sudo systemctl restart rugscan
+sudo journalctl -u rugscan -f --since '5 min ago'
+```
+
+- systemd unit: `/etc/systemd/system/rugscan.service`
+- Caddy reverse-proxies `https://rugscan.<domain>` → `127.0.0.1:8001`
+- Logs: `journalctl -u rugscan`
+
+---
+
+## Cross-repo wiring
+
+```
+solscanner ─POST /api/scan/bundles─▶ rugscan
+                                       │
+                                       └─▶ Helius / DexScreener / Jupiter
+
+scanners/digest      ←── (rugscan is NOT wired into the digest directly;
+                          alerts get into digest only via solscanner's
+                          digestRecorder.js bridge)
+```
+
+- **solscanner** depends on rugscan being reachable at the URL in its
+  `RUGSCAN_URL` env var. If rugscan is down, solscanner skips the rugscan check
+  but still emits alerts based on its own filters.
+- The **scanners** repo (base + bsc scanners) does **not** call rugscan — it has
+  its own per-chain risk checks.
+
+---
+
+## Rules of engagement (for agents)
+
+The owner of this repo has limited coding bandwidth. **Always**:
+
+1. Work on a feature branch (`feat/…` or `chore/…`), never push to `main`.
+2. Write clear commit messages: `<type>(<scope>): <imperative summary>` — e.g.
+   `feat(score): add LP-lock duration check`.
+3. Open a PR via `gh pr create`. Wait for the owner to approve before merging.
+4. After merge, list the rollback command in the final reply:
+   `git revert -m 1 <merge-sha>` (or `git reset --hard <prev-sha>` if not yet
+   pulled to the VM).
+5. **Do not** silently re-enable alerts. `ALERTS_ENABLED` and `EXITS_ENABLED`
+   must stay `false` in a PR unless the owner explicitly asked.
+6. **Do not** spam Telegram. Any change that increases alert volume must explain
+   the new dedupe/cooldown story in the PR description.
+
+---
+
+## Common pitfalls
+
+- **Variable weights are forbidden.** PR #12 removed dynamic weights for a
+  reason — bringing them back will break `test_score_integration.py`. If you
+  need conditional behaviour, change the per-check `status` (pass → warn), not
+  the weight.
+- **Volume Authenticity confidence is meaningful.** `confidence: low` or
+  `unavailable` must collapse to `warn`, not `pass`. Look at how `scanner.py`
+  handles `band == "unknown"` before changing.
+- **Honeypot uses Jupiter quote, not a real swap.** It is a *simulation*. False
+  positives happen on illiquid pairs — that's why the status is `warn` not
+  `fail` when the quote API errors out.
+- **Positions loop has its own Telegram bot.** Don't reuse `WATCHLIST_BOT_TOKEN`
+  for exits — they go to different channels by design.
+- **Cache TTLs are short for a reason.** `CACHE_TTL_SECONDS=60` matches the
+  granularity of DexScreener updates. Bumping it hides freshly-rugged tokens.
+- **Frontend is build-time, not SSR.** `yarn build` outputs static files that
+  Caddy serves. No Node runtime in production.
+
+---
+
+_Last updated: PR #12 (score weights frozen) + F3 Volume Authenticity._
