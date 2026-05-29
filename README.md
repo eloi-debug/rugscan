@@ -64,6 +64,9 @@ rugscan/
 │   │   ├── bundle_detector.py   F2 (PR-A): coordinated-buy detection.
 │   │   ├── pumpfun_velocity.py  F1: bonding-curve velocity score (BCVS).
 │   │   │                         Pump.fun mints only. Default OFF.
+│   │   ├── ceber.py             F2: cluster early-buyer entity recurrence.
+│   │   │                         Own SQLite cache + read-only digest DB.
+│   │   │                         Default OFF.
 │   │   ├── honeypot.py          Sell-simulation against Jupiter quote API.
 │   │   ├── liquidity_watcher.py LP burn/lock state.
 │   │   ├── fib_analyzer.py      Fibonacci retracement levels (positions UI).
@@ -189,9 +192,10 @@ key. This is enforced by `tests/test_score_integration.py`.
 
 ### Currently implemented
 
-| Key    | Feature                       | Repo entry  | Default state | Max penalty |
-| ------ | ----------------------------- | ----------- | ------------- | ----------- |
-| `bcvs` | Bonding Curve Velocity (F1)   | `services/pumpfun_velocity.py` | OFF (`BCVS_ENABLED=false`) | 15 |
+| Key     | Feature                                | Repo entry                     | Default state                 | Max penalty |
+| ------- | -------------------------------------- | ------------------------------ | ----------------------------- | ----------- |
+| `bcvs`  | Bonding Curve Velocity (F1)            | `services/pumpfun_velocity.py` | OFF (`BCVS_ENABLED=false`)    | 15          |
+| `ceber` | Cluster Early-Buyer Recurrence (F2)    | `services/ceber.py`            | OFF (`CEBER_ENABLED=false`)   | 15          |
 
 ### Modifier payload shape
 
@@ -209,13 +213,15 @@ key. This is enforced by `tests/test_score_integration.py`.
 
 `skipped_reason` is one of:
 
-- `disabled`        — env switch is off
-- `not_pumpfun`     — BCVS: bonding-curve PDA doesn't exist for this mint
-- `not_migrated`    — BCVS: still on the curve, no graduation data yet
-- `no_pda_lib`      — BCVS: `solders` not installed (sandbox / dev env)
-- `bad_mint`        — mint address failed validation
-- `rpc_error:*`     — transient RPC failure; will retry next scan
+- `disabled`              — env switch is off
+- `not_pumpfun`           — BCVS: bonding-curve PDA doesn't exist for this mint
+- `not_migrated`          — BCVS: still on the curve, no graduation data yet
+- `no_pda_lib`            — BCVS: `solders` not installed (sandbox / dev env)
+- `bad_mint`              — mint address failed validation
+- `rpc_error:*`           — transient RPC failure; will retry next scan
 - `no_signatures` / `no_block_times` — PDA exists but had no usable history
+- `insufficient_history`  — CEBER: not enough rugged-token cohorts ingested yet (cold start)
+- `no_buyers_found`       — CEBER: Helius returned no swap events for this mint
 
 All skipped reasons yield `penalty: 0` — we never penalize a token because
 our infrastructure failed.
@@ -276,6 +282,20 @@ All env vars live in `backend/.env` (gitignored). Required ones are marked **req
 | `BCVS_PENALTY_FAIL`               | `15`                   | Score-point penalty on FAIL                              |
 | `BCVS_PENALTY_WARN`               | `7`                    | Score-point penalty on WARN                              |
 | `PUMPFUN_PROGRAM_ID`              | canonical Pump.fun     | Override only for forks                                  |
+| **Cluster Early-Buyer Recurrence (F2, CEBER)** |           |                                                          |
+| `CEBER_ENABLED`                   | `false`                | Master switch                                            |
+| `CEBER_BUYERS_PER_TOKEN`          | `20`                   | First-N buyer cohort size (per token)                    |
+| `CEBER_MIN_RUG_COHORTS`           | `25`                   | Cold-start gate; below this → `insufficient_history`     |
+| `CEBER_FAIL_PCT`                  | `30`                   | Overlap % triggering FAIL band                           |
+| `CEBER_WARN_PCT`                  | `15`                   | Overlap % triggering WARN band                           |
+| `CEBER_PENALTY_FAIL`              | `15`                   | Score-point penalty on FAIL                              |
+| `CEBER_PENALTY_WARN`              | `7`                    | Score-point penalty on WARN                              |
+| `CEBER_RUG_PCT_THRESHOLD`         | `-80`                  | Digest snapshot pct ≤ this → classified rugged           |
+| `CEBER_RUG_MIN_AGE_HOURS`         | `24`                   | Min alert age before a token can be classified           |
+| `CEBER_HTTP_TIMEOUT`              | `8`                    | Helius enhanced-tx timeout (seconds)                     |
+| `CEBER_CACHE_TTL_S`               | `3600`                 | In-process per-mint cache TTL                            |
+| `CEBER_DB_PATH`                   | `backend/data/ceber.db`| Owned SQLite file (gitignored)                           |
+| `DIGEST_DB_PATH`                  | _(unset)_              | Read-only path to digest SQLite. On the VM: `/home/agencyboldsights/scanners/digest/data/digest.db` |
 
 **Sanity check**: `curl http://127.0.0.1:8001/api/health` should print
 `{"status":"ok"}` with `alerts_enabled` reflecting the env.
@@ -300,6 +320,8 @@ POST /api/scan           { "mint": "<base58>" }
 GET  /api/scan/{mint}                              ← convenience GET
 POST /api/scan/bundles   { "mint": "<base58>" }    ← full scan w/ F2+F3
 POST /api/scan/pumpfun   { "mint": "<base58>" }    ← BCVS / F1 only (fast)
+POST /api/scan/ceber     { "mint": "<base58>" }    ← CEBER / F2 only (overlap query)
+POST /api/admin/ceber/ingest?limit=N                ← admin: harvest rugged cohorts from digest
 GET  /api/bundles/{mint}                           ← bundle-detector only
 ```
 
