@@ -159,6 +159,76 @@ def test_fixed_weights_for_normalized_checks():
 # Driver
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Risk-modifier tests (F1 BCVS + future F2/F4)
+#
+# Invariant: when `risk_modifiers` is empty or every modifier has penalty=0,
+# compute_risk's `score` MUST equal `base_score` (no behaviour change vs the
+# legacy contract).
+# ---------------------------------------------------------------------------
+
+def test_no_modifiers_score_equals_base_score():
+    out = compute_risk(CLEAN_REPORT)
+    assert out["score"] == out["base_score"], out
+    assert out["modifier_penalty"] == 0, out
+    assert out["score"] == 100, out["score"]
+    assert out["risk_modifiers"] == {}, out["risk_modifiers"]
+
+def test_disabled_modifier_does_not_move_score():
+    report = dict(CLEAN_REPORT)
+    report["risk_modifiers"] = {
+        "bcvs": {"enabled": False, "penalty": 0, "skipped_reason": "disabled"}
+    }
+    out = compute_risk(report)
+    assert out["score"] == 100, out
+    assert out["modifier_penalty"] == 0, out
+
+def test_fail_modifier_subtracts_penalty():
+    report = dict(CLEAN_REPORT)
+    report["risk_modifiers"] = {
+        "bcvs": {"enabled": True, "ok": True, "band": "fail", "penalty": 15}
+    }
+    out = compute_risk(report)
+    assert out["base_score"] == 100, out
+    assert out["modifier_penalty"] == 15, out
+    assert out["score"] == 85, out
+    # Tier should still be Good since 85 ≥ 80.
+    assert out["label"] == "Good", out
+
+def test_warn_modifier_subtracts_partial_penalty():
+    report = dict(CLEAN_REPORT)
+    report["risk_modifiers"] = {
+        "bcvs": {"enabled": True, "ok": True, "band": "warn", "penalty": 7}
+    }
+    out = compute_risk(report)
+    assert out["score"] == 93, out
+
+def test_modifier_cannot_drive_score_below_zero():
+    report = dict(CLEAN_REPORT)
+    report["risk_modifiers"] = {
+        "bcvs":  {"enabled": True, "ok": True, "band": "fail", "penalty": 60},
+        "msis":  {"enabled": True, "ok": True, "band": "fail", "penalty": 60},
+    }
+    out = compute_risk(report)
+    assert out["score"] == 0, out
+    assert out["label"] == "Danger", out
+
+def test_modifier_garbage_penalty_is_ignored():
+    report = dict(CLEAN_REPORT)
+    report["risk_modifiers"] = {
+        "bcvs": {"enabled": True, "penalty": "oops"}
+    }
+    out = compute_risk(report)
+    # Garbage int conversion → modifier penalty 0, score unchanged.
+    assert out["score"] == 100, out
+
+def test_modifier_non_dict_value_is_ignored():
+    report = dict(CLEAN_REPORT)
+    report["risk_modifiers"] = {"bcvs": "not a dict"}  # type: ignore[dict-item]
+    out = compute_risk(report)
+    assert out["score"] == 100, out
+
+
 TESTS = [
     test_clean_token_scores_100,
     test_dirty_token_loses_three_x_15_points,
@@ -166,6 +236,13 @@ TESTS = [
     test_volume_authenticity_skipped_doesnt_move_score,
     test_volume_authenticity_missing_doesnt_break,
     test_fixed_weights_for_normalized_checks,
+    test_no_modifiers_score_equals_base_score,
+    test_disabled_modifier_does_not_move_score,
+    test_fail_modifier_subtracts_penalty,
+    test_warn_modifier_subtracts_partial_penalty,
+    test_modifier_cannot_drive_score_below_zero,
+    test_modifier_garbage_penalty_is_ignored,
+    test_modifier_non_dict_value_is_ignored,
 ]
 
 
