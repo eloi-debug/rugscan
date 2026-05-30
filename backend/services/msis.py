@@ -1,50 +1,64 @@
 """
-F4 — MEV Sandwich Index Score (MSIS)
-====================================
+F4 — MEV Sandwich Intensity Score (MSIS)
+========================================
 
 A risk modifier (parallel to F1 BCVS and F2 CEBER) that flags Solana
-tokens whose **early trade tape** shows classic sandwich-attack
-patterns: an attacker wallet A places a buy immediately before a
-victim's buy, then a sell immediately after — pocketing the price
-impact the victim paid.
+tokens whose **early trade tape** carries the MEV-sandwich signature:
+an attacker wallet ``A`` places a BUY immediately before a different
+wallet's BUY (the victim), then a SELL by the same wallet ``A``, all
+within the same slot window. When a meaningful share of a pool's SOL
+volume is sandwich-mediated, the "volume" you're seeing is adversarial
+or wash, not organic demand.
 
-Why it matters
---------------
-A token that gets heavily sandwiched in its first few minutes is
-either (a) extremely high-attention (so MEV bots target it), which can
-be a good signal, OR (b) being deliberately pumped by a coordinated
-crew using the sandwich pattern as a price-discovery game on retail.
-Empirically, (b) is the common case for new launches with otherwise
-clean checks — so we treat heavy early-tape sandwiching as a moderate
-red flag.
+This module is the V2 rebuild that brings the implementation in line
+with the original Solana Trenches feature spec (F4):
 
-Detection algorithm
--------------------
+  * Spec name: "MEV Sandwich Intensity Score" (MSIS)
+  * Spec metric: ``sandwiched_volume_pct`` = SOL in sandwiched swaps /
+    total SOL volume in the scan window
+  * Spec bands:
+      - ``sandwiched_volume_pct >= 40%``  → FAIL  (penalty +10)
+      - ``15% <= sandwiched_volume_pct < 40%`` → WARN  (penalty +5)
+      - ``sandwiched_volume_pct < 15%``  → PASS
+
+The V1 implementation used an incident-count threshold (3 → FAIL,
+1 → WARN). The detection algorithm itself was correct and is retained
+unchanged; this rebuild swaps the *measurement metric* from raw counts
+to the spec-mandated SOL-volume percentage. Incident counts and
+attacker wallets are still returned in ``details`` for diagnostics.
+
+Combined-cap rule
+-----------------
+The MSIS penalty is correlated with the VA (volume authenticity) score
+under some wash patterns. To avoid double-counting, ``scanner.compute_risk``
+applies a combined cap: when MSIS=FAIL AND VA band == ``likely_wash``,
+the combined penalty contribution of these two modifiers is capped at
++18 (vs. the naive +25 from MSIS alone plus the VA point loss). The cap
+is enforced in ``scanner.py``, not here — this module only emits the
+raw MSIS payload.
+
+Detection algorithm (unchanged from V1)
+---------------------------------------
 For the first ``MSIS_TX_WINDOW`` (default 100) buy/sell swap events on
 the mint (oldest first), we scan a sliding window and flag a SANDWICH
-incident when **all five** of the following hold:
+incident when ALL of the following hold:
 
   1. Tx ``i`` is a BUY by wallet A
-  2. Tx ``j > i`` is a BUY by some other wallet V (the "victim")
+  2. Tx ``j > i`` is a BUY by some other wallet V (the victim)
   3. Tx ``k > j`` is a SELL by the SAME wallet A
   4. ``slot(k) - slot(i) <= MSIS_SLOT_WINDOW`` (default 2 slots ~ 800ms)
-  5. ``k - i <= MSIS_MAX_GAP`` events (default 4) so we don't pair up
-     buys and sells that happen to share a slot range hours apart in
-     a low-volume tape.
+  5. ``k - i <= MSIS_MAX_GAP`` events (default 4)
 
 Each unique (A_buy_sig, victim_sig, A_sell_sig) triple counts as one
-incident. Bands:
-
-  - **FAIL** iff incidents ≥ ``MSIS_FAIL_COUNT`` (default 3) → penalty 10
-  - **WARN** iff incidents ≥ ``MSIS_WARN_COUNT`` (default 1) → penalty 5
-  - else PASS
+incident. The SOL value of the **victim's** swap (price impact source)
+is added to ``sandwiched_sol``; the denominator ``total_sol`` is the
+sum of |SOL delta| across all classified events in the window.
 
 Design choices
 --------------
-- **Single Helius call** for the swap tape (\
-  ``GET /v0/addresses/{mint}/transactions?type=SWAP&limit=100``).
-  Same shape as F2 — we already know how to parse ``tokenTransfers``.
-- **Fail-soft on every path**: no API key, HTTP error, malformed
+- **Single Helius call** for the swap tape (``GET /v0/addresses/{mint}/
+  transactions?type=SWAP&limit=100``). Same pattern as F2.
+- **Fail-soft on every path**: missing API key, HTTP error, malformed
   response, no swaps found → ``skipped_reason`` with penalty 0.
 - **In-process cache** (TTL 1h). Early-tape signature is fixed once
   observed; re-scanning the same mint must not re-spend Helius calls.
@@ -52,8 +66,7 @@ Design choices
   modifier never runs and the response payload is identical to the
   pre-F4 contract.
 
-Payload (consumed by ``scanner.compute_risk`` and any future Telegram
-renderer):
+Payload (consumed by ``scanner.compute_risk`` and the Telegram renderer):
 
 .. code-block:: json
 
@@ -64,7 +77,10 @@ renderer):
         "penalty": 5,
         "skipped_reason": "",
         "details": {
-            "incidents": 1,
+            "sandwiched_volume_pct": 22.4,
+            "sandwiched_sol": 3.41,
+            "total_sol": 15.23,
+            "incidents": 2,
             "txs_inspected": 100,
             "attacker_wallets": ["wA"],
             "sample_incident": {
@@ -83,6 +99,7 @@ import json
 import logging
 import os
 import time
+import warnings as _warnings
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import httpx
@@ -108,13 +125,31 @@ SLOT_WINDOW: int = max(0, int(os.environ.get("MSIS_SLOT_WINDOW", "2")))
 # extremely sparse tapes.
 MAX_GAP: int = max(2, int(os.environ.get("MSIS_MAX_GAP", "4")))
 
-# Band thresholds (incident counts).
-FAIL_COUNT: int = max(1, int(os.environ.get("MSIS_FAIL_COUNT", "3")))
-WARN_COUNT: int = max(1, int(os.environ.get("MSIS_WARN_COUNT", "1")))
+# ─── Band thresholds: spec-aligned sandwiched_volume_pct ────────────────────
+# Per the F4 spec:
+#   sandwiched_volume_pct >= 40%        → FAIL
+#   15% <= sandwiched_volume_pct < 40%  → WARN
+#   sandwiched_volume_pct < 15%         → PASS
+PCT_FAIL: float = float(os.environ.get("MSIS_PCT_FAIL", "40"))
+PCT_WARN: float = float(os.environ.get("MSIS_PCT_WARN", "15"))
 
-# Penalties.
+# Penalties (unchanged).
 PENALTY_FAIL: int = int(os.environ.get("MSIS_PENALTY_FAIL", "10"))
 PENALTY_WARN: int = int(os.environ.get("MSIS_PENALTY_WARN", "5"))
+
+# ── Deprecated V1 env vars ───────────────────────────────────────────────
+# The V1 implementation used incident-count thresholds. The V2 spec-aligned
+# rebuild uses sandwiched_volume_pct. If the operator still has the old
+# env vars set we emit a one-shot DeprecationWarning so they know to
+# migrate, but we don't fail — these names are simply ignored.
+for _legacy in ("MSIS_FAIL_COUNT", "MSIS_WARN_COUNT"):
+    if os.environ.get(_legacy):
+        _warnings.warn(
+            f"{_legacy} is deprecated as of the F4 spec-alignment rebuild. "
+            f"MSIS now bands on sandwiched_volume_pct (see MSIS_PCT_FAIL / "
+            f"MSIS_PCT_WARN). The {_legacy} setting is ignored.",
+            DeprecationWarning, stacklevel=2,
+        )
 
 # Helius config (re-used).
 HELIUS_API_KEY: str = os.environ.get("HELIUS_API_KEY", "")
@@ -128,6 +163,9 @@ POOL_MIN_HITS: int = max(2, int(os.environ.get("MSIS_POOL_MIN_HITS", "3")))
 # Cache.
 _CACHE_TTL_S: int = int(os.environ.get("MSIS_CACHE_TTL_S", "3600"))
 _cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+# Lamports per SOL (for converting Helius `nativeTransfers` amounts).
+_LAMPORTS_PER_SOL: float = 1_000_000_000.0
 
 
 # ─── Payload helpers ────────────────────────────────────────────────────────
@@ -155,7 +193,12 @@ def _skipped(reason: str, **details: Any) -> Dict[str, Any]:
     }
 
 
-def _result(band: str, incidents: int, txs_inspected: int,
+def _result(band: str,
+            sandwiched_volume_pct: float,
+            sandwiched_sol: float,
+            total_sol: float,
+            incidents: int,
+            txs_inspected: int,
             attackers: Sequence[str],
             sample: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if band == "FAIL":
@@ -171,12 +214,18 @@ def _result(band: str, incidents: int, txs_inspected: int,
         "penalty": penalty,
         "skipped_reason": "",
         "details": {
-            "incidents": incidents,
-            "txs_inspected": txs_inspected,
+            # Spec-aligned primary metric: percentage of SOL volume in the
+            # scan window that flowed through detected sandwich triplets.
+            "sandwiched_volume_pct": round(sandwiched_volume_pct, 2),
+            "sandwiched_sol":        round(sandwiched_sol, 4),
+            "total_sol":             round(total_sol, 4),
+            # Diagnostics (still useful for ops/debug).
+            "incidents":             incidents,
+            "txs_inspected":         txs_inspected,
             # Cap the wallet list so this doesn't blow up the response
             # body on noisy tapes.
-            "attacker_wallets": list(attackers)[:10],
-            "sample_incident": sample,
+            "attacker_wallets":      list(attackers)[:10],
+            "sample_incident":       sample,
         },
     }
 
@@ -232,6 +281,67 @@ _QUOTE_MINTS: Set[str] = {
 }
 
 
+def _sol_value_of(tx: Dict[str, Any], user_wallet: str) -> float:
+    """Best-effort SOL value of the swap, in whole SOL, attributed to
+    ``user_wallet``. Looks at:
+
+      1. ``nativeTransfers`` — native SOL legs to/from the user wallet
+         (lamports). Sums |delta| for the user wallet specifically.
+      2. ``tokenTransfers`` of WSOL touching ``user_wallet`` — Helius
+         emits wrapped-SOL legs in tokenTransfers when the swap goes
+         through an SPL wrap/unwrap step.
+
+    Returns 0.0 if neither leg is present (e.g. USDC-quoted swap), which
+    means the swap simply doesn't contribute to total_sol or
+    sandwiched_sol. This is deliberate: the MSIS spec measures SOL
+    volume, and a USDC-quoted swap is structurally outside that base.
+    """
+    if not user_wallet:
+        return 0.0
+
+    total_lamports = 0
+    for nt in tx.get("nativeTransfers") or []:
+        amount = nt.get("amount")
+        if amount is None:
+            continue
+        sender = nt.get("fromUserAccount")
+        receiver = nt.get("toUserAccount")
+        if sender == user_wallet or receiver == user_wallet:
+            try:
+                total_lamports += abs(int(amount))
+            except (TypeError, ValueError):
+                continue
+
+    wsol_amount: float = 0.0
+    for t in tx.get("tokenTransfers") or []:
+        if t.get("mint") != "So11111111111111111111111111111111111111112":
+            continue
+        sender = t.get("fromUserAccount")
+        receiver = t.get("toUserAccount")
+        if sender != user_wallet and receiver != user_wallet:
+            continue
+        # Helius can emit WSOL amount as `tokenAmount` (float, whole
+        # tokens) or `rawTokenAmount: {tokenAmount, decimals}`.
+        ta = t.get("tokenAmount")
+        if ta is not None:
+            try:
+                wsol_amount += abs(float(ta))
+                continue
+            except (TypeError, ValueError):
+                pass
+        raw = t.get("rawTokenAmount") or {}
+        raw_amt = raw.get("tokenAmount")
+        decimals = raw.get("decimals")
+        if raw_amt is not None and decimals is not None:
+            try:
+                wsol_amount += abs(int(raw_amt)) / (10 ** int(decimals))
+            except (TypeError, ValueError):
+                continue
+
+    sol_from_native = total_lamports / _LAMPORTS_PER_SOL
+    return sol_from_native + wsol_amount
+
+
 def _classify_swap(tx: Dict[str, Any], mint: str,
                    pools: Optional[Set[str]] = None) -> Optional[Dict[str, Any]]:
     """Reduce a Helius parsed transaction down to a single canonical
@@ -243,6 +353,7 @@ def _classify_swap(tx: Dict[str, Any], mint: str,
             "slot":      <int>,
             "timestamp": <int>,
             "signature": "<sig>",
+            "sol_value": <float>,   # |SOL delta| attributed to this swap
         }
 
     Or ``None`` if the tx doesn't contain a clean buy/sell of ``mint``
@@ -376,6 +487,7 @@ def _classify_swap(tx: Dict[str, Any], mint: str,
         "slot":      int(tx.get("slot") or 0),
         "timestamp": int(tx.get("timestamp") or 0),
         "signature": tx.get("signature") or "",
+        "sol_value": _sol_value_of(tx, wallet),
     }
 
 
@@ -387,6 +499,9 @@ def _detect_sandwiches(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     dict per detected sandwich incident. Each (attacker_buy_sig,
     victim_sig, attacker_sell_sig) triple is counted at most once
     (de-duplicated by the attacker's BUY signature).
+
+    Each incident dict includes ``victim_sol`` — the |SOL delta| of the
+    victim's swap — which is what gets summed into ``sandwiched_sol``.
     """
     incidents: List[Dict[str, Any]] = []
     used_buy_sigs: Set[str] = set()
@@ -408,6 +523,7 @@ def _detect_sandwiches(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         saw_victim = False
         victim_sig: Optional[str] = None
         victim_wallet: Optional[str] = None
+        victim_sol: float = 0.0
         for j in range(i + 1, min(n, i + 1 + MAX_GAP)):
             ev = events[j]
             slot_delta = ev["slot"] - a_buy["slot"]
@@ -420,6 +536,7 @@ def _detect_sandwiches(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     saw_victim = True
                     victim_sig = ev["signature"]
                     victim_wallet = ev["wallet"]
+                    victim_sol = float(ev.get("sol_value") or 0.0)
                 continue
             if ev["side"] == "sell" and ev["wallet"] == attacker and saw_victim:
                 incidents.append({
@@ -430,6 +547,7 @@ def _detect_sandwiches(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     "buy_sig":   a_buy["signature"],
                     "victim_sig": victim_sig,
                     "sell_sig":  ev["signature"],
+                    "victim_sol": victim_sol,
                 })
                 used_buy_sigs.add(a_buy["signature"])
                 break
@@ -497,9 +615,22 @@ def analyze(mint: str) -> Dict[str, Any]:
     incidents = _detect_sandwiches(events)
     attackers = sorted({inc["attacker"] for inc in incidents})
 
-    if len(incidents) >= FAIL_COUNT:
+    # ── Spec-aligned metric: sandwiched_volume_pct ──────────────────
+    # Numerator: |SOL delta| of the victim swap in each detected incident.
+    # Denominator: |SOL delta| across ALL classified events in the window.
+    # If total_sol is 0 (e.g. all USDC-quoted swaps and no native SOL leg)
+    # the metric is undefined → return PASS with a zero numerator to keep
+    # the modifier fail-soft.
+    sandwiched_sol = sum(float(inc.get("victim_sol") or 0.0) for inc in incidents)
+    total_sol = sum(float(ev.get("sol_value") or 0.0) for ev in events)
+    if total_sol > 0:
+        pct = (sandwiched_sol / total_sol) * 100.0
+    else:
+        pct = 0.0
+
+    if pct >= PCT_FAIL:
         band = "FAIL"
-    elif len(incidents) >= WARN_COUNT:
+    elif pct >= PCT_WARN:
         band = "WARN"
     else:
         band = "PASS"
@@ -518,6 +649,9 @@ def analyze(mint: str) -> Dict[str, Any]:
 
     payload = _result(
         band=band,
+        sandwiched_volume_pct=pct,
+        sandwiched_sol=sandwiched_sol,
+        total_sol=total_sol,
         incidents=len(incidents),
         txs_inspected=txs_inspected,
         attackers=attackers,
@@ -538,4 +672,5 @@ __all__ = [
     "_classify_swap",
     "_detect_sandwiches",
     "_fetch_swap_tape",
+    "_sol_value_of",
 ]
