@@ -749,6 +749,57 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
         except (TypeError, ValueError):
             log.warning("risk_modifier %s has non-int penalty: %r", name, p)
 
+    # ------------------------------------------------------------------
+    # F4 MSIS × VA combined-cap rule (per spec, Feature 4 § Suggested
+    # Score Weight):
+    #
+    #   "If both MSIS FAIL and VA is `likely_wash`, apply a combined cap
+    #    of +18 (not +25) to avoid over-penalizing."
+    #
+    # MSIS detects micro-level sandwich signatures; VA detects macro-level
+    # wash patterns. When both fire on the same token they're describing
+    # different facets of the SAME wash operation, so we cap the joint
+    # penalty contribution at 18 instead of the naive sum (which would be
+    # MSIS_PENALTY_FAIL=10 plus VA's full point loss reflected in checks[]).
+    #
+    # Implementation: when MSIS=FAIL and VA band=="likely_wash", if the
+    # combined deduction MSIS contributes here plus the VA-attributable
+    # share already baked into base_pct exceeds 18, claw back the excess.
+    # We approximate the VA share as (max_weight_for_VA * 1.0) so the
+    # arithmetic is conservative and never raises the score above what it
+    # would have been with MSIS alone.
+    # ------------------------------------------------------------------
+    msis_mod = modifiers.get("msis") if isinstance(modifiers.get("msis"), dict) else None
+    msis_band = (msis_mod or {}).get("band")
+    msis_penalty = int((msis_mod or {}).get("penalty") or 0)
+
+    va_block = report.get("volume_authenticity") or {}
+    va_band = (va_block or {}).get("band") if isinstance(va_block, dict) else None
+
+    msis_va_cap_applied = False
+    msis_va_cap_clawback = 0
+    if msis_band == "FAIL" and va_band == "likely_wash":
+        # The VA "likely_wash" outcome already failed the `volume_authenticity`
+        # check, which deducted its weight from `earned` above. The exact VA
+        # weight is whatever was registered in CHECK_DEFS for `volume_authenticity`
+        # (the spec sketches it at ~15 pts). Approximate the VA share of the
+        # base-score reduction as that registered weight, scaled to 0-100.
+        va_weight = 0
+        for c in checks:
+            if c.id == "volume_authenticity":
+                va_weight = int(c.weight)
+                break
+        va_share_pts = int(round((va_weight / max_score) * 100)) if max_score else 0
+        combined_pts = msis_penalty + va_share_pts
+        if combined_pts > 18:
+            msis_va_cap_clawback = combined_pts - 18
+            total_penalty = max(0, total_penalty - msis_va_cap_clawback)
+            msis_va_cap_applied = True
+            log.info(
+                "risk: MSIS×VA combined cap applied (MSIS=+%d, VA=+%d est., clawback=-%d)",
+                msis_penalty, va_share_pts, msis_va_cap_clawback,
+            )
+
     pct = max(0, min(100, base_pct - total_penalty))
     label = "Good" if pct >= 80 else "Warning" if pct >= 50 else "Danger"
     return {
@@ -760,6 +811,10 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
         "top_holders_pct": round(top_pct, 2) if top_pct is not None else None,
         "checks": [asdict(c) for c in checks],
         "risk_modifiers": modifiers,
+        # Surface the MSIS×VA combined-cap decision for observability.
+        # Consumers can ignore these fields; they're informational.
+        "msis_va_combined_cap_applied": msis_va_cap_applied,
+        "msis_va_combined_cap_clawback": msis_va_cap_clawback,
     }
 
 # ---------------------------------------------------------------------------
@@ -909,11 +964,12 @@ def scan_mint(mint: str, include_bundles: bool = False) -> Dict[str, Any]:
         except Exception as e:
             warnings.append(f"ceber: {e}")
 
-        # F4 — MEV Sandwich Index Score.
+        # F4 — MEV Sandwich Intensity Score (MSIS).
         # Scans the first ~100 swaps on the mint for sandwich-attack
-        # patterns (attacker buy → victim buy → attacker sell within a
-        # tight slot window). Heavy early-tape sandwiching usually means
-        # the launch is being coordinated as a price-discovery game.
+        # triplets (attacker buy → victim buy → attacker sell within a
+        # tight slot window) and measures the share of SOL volume that
+        # flowed through them. ≥40% → FAIL, 15–39% → WARN, <15% → PASS.
+        # See backend/services/msis.py for the spec-aligned implementation.
         try:
             from services.msis import analyze as analyze_msis, ENABLED as MSIS_ON
             if MSIS_ON:

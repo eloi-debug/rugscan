@@ -199,7 +199,7 @@ key. This is enforced by `tests/test_score_integration.py`.
 | ------- | -------------------------------------- | ------------------------------ | ----------------------------- | ----------- |
 | `bcvs`  | Bonding Curve Velocity (F1)            | `services/pumpfun_velocity.py` | OFF (`BCVS_ENABLED=false`)    | 15          |
 | `ceber` | Cluster Early-Buyer Recurrence (F2)    | `services/ceber.py`            | OFF (`CEBER_ENABLED=false`)   | 15          |
-| `msis`  | MEV Sandwich Index Score (F4)          | `services/msis.py`             | OFF (`MSIS_ENABLED=false`)    | 10          |
+| `msis`  | MEV Sandwich Intensity Score (F4)      | `services/msis.py`             | OFF (`MSIS_ENABLED=false`)    | 10          |
 
 ### Modifier payload shape
 
@@ -303,18 +303,25 @@ All env vars live in `backend/.env` (gitignored). Required ones are marked **req
 | `CEBER_CACHE_TTL_S`               | `3600`                 | In-process per-mint cache TTL                            |
 | `CEBER_DB_PATH`                   | `backend/data/ceber.db`| Owned SQLite file (gitignored)                           |
 | `DIGEST_DB_PATH`                  | _(unset)_              | Read-only path to digest SQLite. On the VM: `/home/agencyboldsights/scanners/digest/data/digest.db` |
-| **MEV Sandwich Index Score (F4, MSIS)** |              |                                                          |
+| **MEV Sandwich Intensity Score (F4, MSIS)** |          |                                                          |
 | `MSIS_ENABLED`                    | `false`                | Master switch                                            |
 | `MSIS_TX_WINDOW`                  | `100`                  | First-N swap txs scanned per mint (oldest first)          |
 | `MSIS_SLOT_WINDOW`                | `2`                    | Max slots between attacker buy + matching sell (≈2 = 800ms) |
 | `MSIS_MAX_GAP`                    | `4`                    | Max ordinal gap (events) between attacker buy + sell      |
-| `MSIS_FAIL_COUNT`                 | `3`                    | Sandwich incident count triggering FAIL                   |
-| `MSIS_WARN_COUNT`                 | `1`                    | Sandwich incident count triggering WARN                   |
+| `MSIS_PCT_FAIL`                   | `40`                   | `sandwiched_volume_pct` ≥ this → FAIL (spec-aligned)      |
+| `MSIS_PCT_WARN`                   | `15`                   | `sandwiched_volume_pct` ≥ this → WARN (spec-aligned)      |
 | `MSIS_PENALTY_FAIL`               | `10`                   | Score-point penalty on FAIL                               |
 | `MSIS_PENALTY_WARN`               | `5`                    | Score-point penalty on WARN                               |
 | `MSIS_POOL_MIN_HITS`              | `3`                    | Wallet appearing as mint counterparty in ≥N txs is treated as pool |
 | `MSIS_HTTP_TIMEOUT`               | `8`                    | Helius enhanced-tx timeout (seconds)                     |
 | `MSIS_CACHE_TTL_S`                | `3600`                 | In-process per-mint cache TTL                            |
+
+**MSIS spec alignment notes (v2):**
+
+- Bands key on `sandwiched_volume_pct = sandwiched_sol / total_sol × 100` (SOL volume in detected sandwiches as a share of total SOL volume in the scan window), **not** raw incident counts.
+- New payload fields under `details`: `sandwiched_volume_pct`, `sandwiched_sol`, `total_sol`. The diagnostic `incidents` count is retained for ops.
+- Combined cap with Volume Authenticity: when MSIS = `FAIL` **and** VA `band == "likely_wash"`, the combined contribution of MSIS penalty + VA penalty share is **capped at +18 points** by `compute_risk()`. Surfaces in the response as `msis_va_combined_cap_applied` + `msis_va_combined_cap_clawback`.
+- Legacy env vars `MSIS_FAIL_COUNT` and `MSIS_WARN_COUNT` are now ignored. Setting them emits a `DeprecationWarning` but does not crash — you can safely leave them in old `.env` files until you clean them up.
 
 **Sanity check**: `curl http://127.0.0.1:8000/api/health` should print
 `{"status":"ok"}` with `alerts_enabled` reflecting the env.
