@@ -186,7 +186,7 @@ def test_disabled_modifier_does_not_move_score():
 def test_fail_modifier_subtracts_penalty():
     report = dict(CLEAN_REPORT)
     report["risk_modifiers"] = {
-        "bcvs": {"enabled": True, "ok": True, "band": "fail", "penalty": 15}
+        "bcvs": {"enabled": True, "ok": True, "band": "FAIL", "penalty": 15}
     }
     out = compute_risk(report)
     assert out["base_score"] == 100, out
@@ -198,7 +198,7 @@ def test_fail_modifier_subtracts_penalty():
 def test_warn_modifier_subtracts_partial_penalty():
     report = dict(CLEAN_REPORT)
     report["risk_modifiers"] = {
-        "bcvs": {"enabled": True, "ok": True, "band": "warn", "penalty": 7}
+        "bcvs": {"enabled": True, "ok": True, "band": "WARN", "penalty": 7}
     }
     out = compute_risk(report)
     assert out["score"] == 93, out
@@ -206,7 +206,7 @@ def test_warn_modifier_subtracts_partial_penalty():
 def test_modifier_cannot_drive_score_below_zero():
     report = dict(CLEAN_REPORT)
     report["risk_modifiers"] = {
-        "bcvs":  {"enabled": True, "ok": True, "band": "fail", "penalty": 60},
+        "bcvs":  {"enabled": True, "ok": True, "band": "FAIL", "penalty": 60},
         "msis":  {"enabled": True, "ok": True, "band": "fail", "penalty": 60},
     }
     out = compute_risk(report)

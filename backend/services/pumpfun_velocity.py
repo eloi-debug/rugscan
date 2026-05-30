@@ -206,16 +206,20 @@ def _classify(time_to_grad: int, steps_to_grad: int) -> Dict[str, Any]:
     thin = steps_to_grad < THIN_THRESHOLD_STEPS
     medium_steps = steps_to_grad < MID_THRESHOLD_STEPS
 
+    # Note: bands are emitted UPPERCASE to match the rest of the risk-modifier
+    # framework (CEBER, MSIS, CMSS all use PASS/WARN/FAIL). The Telegram
+    # renderer in solscanner is now case-insensitive but we prefer canonical
+    # casing here so downstream consumers (digest, dashboards) match.
     if fast and thin:
-        return {"band": "fail", "penalty": PENALTY_FAIL,
+        return {"band": "FAIL", "penalty": PENALTY_FAIL,
                 "reason": f"insider-completed: {time_to_grad}s, {steps_to_grad} steps"}
     if fast or thin:
-        return {"band": "warn", "penalty": PENALTY_WARN,
+        return {"band": "WARN", "penalty": PENALTY_WARN,
                 "reason": f"fast or thin: {time_to_grad}s, {steps_to_grad} steps"}
     if medium_time or medium_steps:
-        return {"band": "warn", "penalty": PENALTY_WARN,
+        return {"band": "WARN", "penalty": PENALTY_WARN,
                 "reason": f"below median: {time_to_grad}s, {steps_to_grad} steps"}
-    return {"band": "pass", "penalty": 0,
+    return {"band": "PASS", "penalty": 0,
             "reason": f"healthy: {time_to_grad}s, {steps_to_grad} steps"}
 
 def _is_curve_complete(account_data: Optional[Dict[str, Any]]) -> bool:
@@ -315,10 +319,13 @@ def analyze(mint: str) -> Dict[str, Any]:
             result["band"] = cls["band"]
             result["penalty"] = cls["penalty"]
             result["details"].update({
+                # Keep legacy key for any existing consumer, also expose the
+                # shorter alias the Telegram renderer reads.
                 "time_to_grad_seconds": time_to_grad,
-                "steps_to_grad": steps_to_grad,
-                "steps_truncated": steps_truncated,
-                "reason": cls["reason"],
+                "time_to_grad_s":       time_to_grad,
+                "steps_to_grad":        steps_to_grad,
+                "steps_truncated":      steps_truncated,
+                "reason":               cls["reason"],
                 "thresholds": {
                     "fast_sec":   FAST_THRESHOLD_SEC,
                     "slow_sec":   SLOW_THRESHOLD_SEC,
