@@ -31,26 +31,26 @@ from services import pumpfun_velocity as pv  # noqa: E402
 
 def test_classify_fail_fast_and_thin():
     c = pv._classify(time_to_grad=20, steps_to_grad=50)
-    assert c["band"] == "fail", c
+    assert c["band"] == "FAIL", c
     assert c["penalty"] == pv.PENALTY_FAIL, c
 
 def test_classify_warn_fast_only():
     c = pv._classify(time_to_grad=20, steps_to_grad=500)
-    assert c["band"] == "warn", c
+    assert c["band"] == "WARN", c
     assert c["penalty"] == pv.PENALTY_WARN, c
 
 def test_classify_warn_thin_only():
     c = pv._classify(time_to_grad=600, steps_to_grad=50)
-    assert c["band"] == "warn", c
+    assert c["band"] == "WARN", c
 
 def test_classify_warn_below_median():
     # 100s and 200 steps \u2014 below the median 4.4min/457 but neither extreme
     c = pv._classify(time_to_grad=100, steps_to_grad=200)
-    assert c["band"] == "warn", c
+    assert c["band"] == "WARN", c
 
 def test_classify_pass_healthy():
     c = pv._classify(time_to_grad=600, steps_to_grad=500)
-    assert c["band"] == "pass", c
+    assert c["band"] == "PASS", c
     assert c["penalty"] == 0, c
 
 # ---------------------------------------------------------------------------
