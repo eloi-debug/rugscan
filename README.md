@@ -500,6 +500,11 @@ Top-level `backend_test.py` is a live smoke test — it expects a running server
 
 ## Deploy (VM)
 
+> **Setting up a brand-new VM?** See [`GCP_VM_HOSTING.md`](./GCP_VM_HOSTING.md)
+> for a complete A-to-Z guide: VM sizing, Python venv, Caddy + HTTPS,
+> CEBER bootstrap, backups, and migration steps. The section below is
+> the short-form day-to-day deploy recipe for the existing VM.
+
 The production deployment lives on the GCP VM `solana-scanner` as user
 `agencyboldsights`. The service uses **systemctl, not pm2**. The Python
 venv lives at `~/rugscan/venv` and `requirements.txt` is inside
