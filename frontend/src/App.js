@@ -19,6 +19,10 @@ import { ResultsSkeleton } from "./components/ResultsSkeleton";
 import { BundleAnalysisCard } from "./components/BundleAnalysisCard";
 import { HoneypotCard } from "./components/HoneypotCard";
 import { VolumeAuthenticityCard } from "./components/VolumeAuthenticityCard";
+import { BcvsCard } from "./components/BcvsCard";
+import { CeberCard } from "./components/CeberCard";
+import { MsisCard } from "./components/MsisCard";
+import { CmssCard } from "./components/CmssCard";
 import { LiquidityBleedDashboard } from "./components/LiquidityBleedDashboard";
 import { PositionsPanel } from "./components/PositionsPanel";
 import { scanMint } from "./lib/api";
@@ -285,6 +289,34 @@ export default function App() {
                   />
                 </div>
               ) : null}
+
+              {/* F1/F2/F3/F4 risk modifier cards. Each card returns null
+                  when its payload is undefined, so we render unconditionally
+                  and the cards self-hide on legacy responses. */}
+              {report.risk_modifiers?.bcvs ? (
+                <div className="lg:col-span-6">
+                  <BcvsCard bcvs={report.risk_modifiers.bcvs} />
+                </div>
+              ) : null}
+              {report.risk_modifiers?.ceber ? (
+                <div className="lg:col-span-6">
+                  <CeberCard ceber={report.risk_modifiers.ceber} />
+                </div>
+              ) : null}
+              {report.risk_modifiers?.msis ? (
+                <div className="lg:col-span-6">
+                  <MsisCard
+                    msis={report.risk_modifiers.msis}
+                    risk={report.risk}
+                  />
+                </div>
+              ) : null}
+              {report.risk_modifiers?.cmss ? (
+                <div className="lg:col-span-6">
+                  <CmssCard cmss={report.risk_modifiers.cmss} />
+                </div>
+              ) : null}
+
               <div className="lg:col-span-12">
                 <BundleAnalysisCard mint={report.mint} />
               </div>
