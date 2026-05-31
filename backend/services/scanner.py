@@ -977,6 +977,28 @@ def scan_mint(mint: str, include_bundles: bool = False) -> Dict[str, Any]:
         except Exception as e:
             warnings.append(f"msis: {e}")
 
+        # F3 — Copycat Mint Similarity Score (CMSS).
+        # Compares the candidate's name/symbol against (1) DexScreener's
+        # Solana boosted-trending list and (2) recent alerts from the
+        # shared digest DB (when available). FAIL on a trending-list hit
+        # (impersonation of a hyped token); WARN on a recent-alert hit
+        # (echo of something already alerted in the last 48h).
+        try:
+            from services.cmss import analyze as analyze_cmss, ENABLED as CMSS_ON
+            if CMSS_ON:
+                jup_block = out.get("jupiter") or {}
+                md_block = out.get("metadata") or {}
+                cand_name = (jup_block.get("name") or md_block.get("name") or "") if isinstance(jup_block, dict) else ""
+                cand_symbol = (jup_block.get("symbol") or md_block.get("symbol") or "") if isinstance(jup_block, dict) else ""
+                # Defensive — metadata may be the only source
+                if not cand_name and isinstance(md_block, dict):
+                    cand_name = md_block.get("name") or ""
+                if not cand_symbol and isinstance(md_block, dict):
+                    cand_symbol = md_block.get("symbol") or ""
+                modifiers["cmss"] = analyze_cmss(mint, name=cand_name, symbol=cand_symbol)
+        except Exception as e:
+            warnings.append(f"cmss: {e}")
+
         out["risk_modifiers"] = modifiers
         out["risk"] = compute_risk(out)
         return out
