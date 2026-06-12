@@ -70,8 +70,13 @@ HELIUS_RPC_URL = (
     else ""
 )
 
-# Locked decisions:
-SAMPLE_LIMIT = int(os.environ.get("VOLAUTH_SAMPLE_LIMIT", "200"))
+# Inline sample size. Dropped 200 -> 75: the CV/symmetry/concentration
+# signals saturate well before 200 samples, and 200 serial getTransaction
+# calls on every full scan was a dominant latency term (F4). MIN_INSPECTED
+# (30) still gates the per-swap sub-scores, so confidence is unchanged for
+# pools with fewer than 75 swaps. Override with VOLAUTH_SAMPLE_LIMIT for an
+# opt-in deep mode.
+SAMPLE_LIMIT = int(os.environ.get("VOLAUTH_SAMPLE_LIMIT", "75"))
 MIN_INSPECTED_FOR_PER_SWAP = int(os.environ.get("VOLAUTH_MIN_INSPECTED", "30"))
 RPC_TIMEOUT_SEC = float(os.environ.get("VOLAUTH_RPC_TIMEOUT", "12"))
 
