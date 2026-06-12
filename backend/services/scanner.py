@@ -6,6 +6,7 @@ This module is the production-grade twin of /app/test_core.py (the POC).
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
 import time
@@ -56,6 +57,11 @@ RAYDIUM_V4_PROGRAM = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
 _RAYDIUM_V4_LP_MINT_OFFSET = 496
 HTTP_TIMEOUT = 30.0
 MAX_RPC_ATTEMPTS = 4
+# Inline /api/scan/bundles wallet cap (F15). The standalone /api/bundles
+# fast path keeps the looser default cap (50) since its latency budget is
+# wider; the inline path trims to the top 25 holders, which carry the
+# coordination signal, to fit solscanner's ~15-20s budget.
+INLINE_BUNDLE_WALLET_CAP = int(os.environ.get("INLINE_BUNDLE_WALLET_CAP", "25"))
 
 # ---------------------------------------------------------------------------
 # RPC core
@@ -76,7 +82,24 @@ def _is_blocked(err: Any) -> bool:
         or "not allowed" in msg or "too many accounts" in msg
     )
 
-def _post_rpc(client: httpx.Client, method: str, params: list) -> Any:
+def _cache_key(method: str, params: list) -> str:
+    """Stable string key for a (method, params) RPC pair."""
+    try:
+        return method + ":" + json.dumps(params, sort_keys=True, default=str)
+    except Exception:
+        return method + ":" + repr(params)
+
+
+def _post_rpc(client: httpx.Client, method: str, params: list,
+              cache: Optional[Dict[str, Any]] = None) -> Any:
+    # Request-scoped de-dupe: identical (method, params) within one scan are
+    # served from the cache instead of re-hitting the provider (F2/F14). The
+    # cache is a plain dict owned by the caller and lives only for the scan.
+    ck: Optional[str] = None
+    if cache is not None:
+        ck = _cache_key(method, params)
+        if ck in cache:
+            return cache[ck]
     last_err: Optional[Exception] = None
     body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     for endpoint in RPC_ENDPOINTS:
@@ -104,7 +127,10 @@ def _post_rpc(client: httpx.Client, method: str, params: list) -> Any:
                         time.sleep(1.0 + 1.0 * attempt)
                         continue
                     raise RuntimeError(f"RPC error {method} via {endpoint}: {err}")
-                return data["result"]
+                result = data["result"]
+                if ck is not None and cache is not None:
+                    cache[ck] = result
+                return result
             except httpx.HTTPError as e:
                 last_err = e
                 time.sleep(0.6 + 0.5 * attempt)
@@ -112,6 +138,31 @@ def _post_rpc(client: httpx.Client, method: str, params: list) -> Any:
         # Inner loop exhausted (timeout / 429 / 401-403 / blocked) — fall
         # through to the next endpoint instead of failing the whole scan.
     raise RuntimeError(f"All RPC endpoints failed for {method}: {last_err}")
+
+
+class SharedRpc:
+    """Per-scan RPC handle (F2/F14): one shared httpx.Client with the
+    failover-correct `_post_rpc` plus a request-scoped result cache so the
+    scanner and every sub-analyzer (honeypot / volume_authenticity /
+    bundle_detector) de-dupe identical calls within a single scan instead of
+    each rolling its own single-endpoint client.
+
+    The cache lives only for the lifetime of this object. It is safe to share
+    the underlying httpx.Client across threads (httpx.Client is thread-safe
+    for concurrent requests); the cache dict's get/set are atomic enough for
+    our read-mostly de-dupe use under the bounded thread pool.
+    """
+
+    __slots__ = ("client", "cache")
+
+    def __init__(self, client: httpx.Client,
+                 cache: Optional[Dict[str, Any]] = None) -> None:
+        self.client = client
+        self.cache = cache if cache is not None else {}
+
+    def call(self, method: str, params: list) -> Any:
+        return _post_rpc(self.client, method, params, cache=self.cache)
+
 
 def _get_json(client: httpx.Client, url: str, attempt: int = 0) -> Optional[Any]:
     try:
@@ -185,8 +236,9 @@ def parse_metaplex_metadata(data: bytes) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Fetchers
 # ---------------------------------------------------------------------------
-def fetch_mint_info(client: httpx.Client, mint: str) -> Dict[str, Any]:
-    res = _post_rpc(client, "getAccountInfo", [mint, {"encoding": "jsonParsed"}])
+def fetch_mint_info(client: httpx.Client, mint: str,
+                    cache: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    res = _post_rpc(client, "getAccountInfo", [mint, {"encoding": "jsonParsed"}], cache=cache)
     if not res or not res.get("value"):
         raise RuntimeError("Mint account not found")
     val = res["value"]
@@ -203,13 +255,15 @@ def fetch_mint_info(client: httpx.Client, mint: str) -> Dict[str, Any]:
         "extensions": info.get("extensions"),
     }
 
-def fetch_token_supply(client: httpx.Client, mint: str) -> Dict[str, Any]:
-    res = _post_rpc(client, "getTokenSupply", [mint])
+def fetch_token_supply(client: httpx.Client, mint: str,
+                       cache: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    res = _post_rpc(client, "getTokenSupply", [mint], cache=cache)
     return res.get("value", {}) if res else {}
 
-def fetch_largest_accounts(client: httpx.Client, mint: str, limit: int = 20) -> List[Dict[str, Any]]:
+def fetch_largest_accounts(client: httpx.Client, mint: str, limit: int = 20,
+                           cache: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     try:
-        res = _post_rpc(client, "getTokenLargestAccounts", [mint])
+        res = _post_rpc(client, "getTokenLargestAccounts", [mint], cache=cache)
     except Exception as e:
         msg = str(e).lower()
         if ("too many" in msg or "overloaded" in msg or "timeout" in msg
@@ -221,10 +275,11 @@ def fetch_largest_accounts(client: httpx.Client, mint: str, limit: int = 20) -> 
     return accs[:limit]
 
 def fetch_owners_for_token_accounts(
-    client: httpx.Client, addrs: List[str]) -> Dict[str, str]:
+    client: httpx.Client, addrs: List[str],
+    cache: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
     if not addrs:
         return {}
-    res = _post_rpc(client, "getMultipleAccounts", [addrs, {"encoding": "jsonParsed"}])
+    res = _post_rpc(client, "getMultipleAccounts", [addrs, {"encoding": "jsonParsed"}], cache=cache)
     out: Dict[str, str] = {}
     values = (res or {}).get("value", []) or []
     for addr, val in zip(addrs, values):
@@ -234,9 +289,10 @@ def fetch_owners_for_token_accounts(
         out[addr] = owner
     return out
 
-def fetch_metadata(client: httpx.Client, mint: str) -> Dict[str, Any]:
+def fetch_metadata(client: httpx.Client, mint: str,
+                   cache: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     pda = derive_metadata_pda(mint)
-    res = _post_rpc(client, "getAccountInfo", [pda, {"encoding": "base64"}])
+    res = _post_rpc(client, "getAccountInfo", [pda, {"encoding": "base64"}], cache=cache)
     if not res or not res.get("value"):
         return {"pda": pda, "exists": False}
     data_field = res["value"].get("data")
@@ -251,7 +307,8 @@ def fetch_metadata(client: httpx.Client, mint: str) -> Dict[str, Any]:
     except Exception as e:
         return {"pda": pda, "exists": True, "parse_error": str(e), "raw_size": len(raw)}
 
-def fetch_deployer(client: httpx.Client, mint: str) -> Optional[Dict[str, Any]]:
+def fetch_deployer(client: httpx.Client, mint: str,
+                   cache: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
     before: Optional[str] = None
     oldest_sig: Optional[str] = None
     oldest_block_time: Optional[int] = None
@@ -261,7 +318,7 @@ def fetch_deployer(client: httpx.Client, mint: str) -> Optional[Dict[str, Any]]:
         if before:
             params[1]["before"] = before
         try:
-            sigs = _post_rpc(client, "getSignaturesForAddress", params) or []
+            sigs = _post_rpc(client, "getSignaturesForAddress", params, cache=cache) or []
         except Exception:
             break
         if not sigs:
@@ -280,7 +337,8 @@ def fetch_deployer(client: httpx.Client, mint: str) -> Optional[Dict[str, Any]]:
     try:
         tx = _post_rpc(
             client, "getTransaction",
-            [oldest_sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}])
+            [oldest_sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}],
+            cache=cache)
     except Exception:
         return {"deployer": None, "first_signature": oldest_sig, "block_time": oldest_block_time}
     if not tx:
@@ -306,11 +364,12 @@ def fetch_deployer(client: httpx.Client, mint: str) -> Optional[Dict[str, Any]]:
         "slot": tx.get("slot"),
     }
 
-def fetch_deployer_history(client: httpx.Client, deployer: str, max_check: int = 50) -> Dict[str, Any]:
+def fetch_deployer_history(client: httpx.Client, deployer: str, max_check: int = 50,
+                           cache: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     if not deployer:
         return {"checked": 0}
     try:
-        sigs = _post_rpc(client, "getSignaturesForAddress", [deployer, {"limit": max_check}]) or []
+        sigs = _post_rpc(client, "getSignaturesForAddress", [deployer, {"limit": max_check}], cache=cache) or []
     except Exception:
         return {"checked": 0}
     sample = sigs[:5]
@@ -319,7 +378,8 @@ def fetch_deployer_history(client: httpx.Client, deployer: str, max_check: int =
         try:
             tx = _post_rpc(
                 client, "getTransaction",
-                [s["signature"], {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}])
+                [s["signature"], {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}],
+                cache=cache)
         except Exception:
             continue
         if not tx:
@@ -382,7 +442,8 @@ def _extract_lp_mint_raydium_v4(data: bytes) -> Optional[str]:
         return None
     return base58.b58encode(raw).decode("ascii")
 
-def fetch_lp_burn_data(client: httpx.Client, pairs: List[Dict[str, Any]]) -> Dict[str, Any]:
+def fetch_lp_burn_data(client: httpx.Client, pairs: List[Dict[str, Any]],
+                       cache: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Analyze LP burn/lock for token pairs from DexScreener.
     Returns a dict with burned_pct, locked_pct, unlocked_pct, locker, detail, available.
     """
@@ -407,7 +468,7 @@ def fetch_lp_burn_data(client: httpx.Client, pairs: List[Dict[str, Any]]) -> Dic
             continue
         try:
             res = _post_rpc(client, "getAccountInfo",
-                            [pair_addr, {"encoding": "base64"}])
+                            [pair_addr, {"encoding": "base64"}], cache=cache)
         except Exception:
             log.warning("Failed getAccountInfo for pool %s: skipping", pair_addr)
             continue
@@ -429,7 +490,7 @@ def fetch_lp_burn_data(client: httpx.Client, pairs: List[Dict[str, Any]]) -> Dic
         if not lp_mint:
             continue
         try:
-            supply_res = _post_rpc(client, "getTokenSupply", [lp_mint])
+            supply_res = _post_rpc(client, "getTokenSupply", [lp_mint], cache=cache)
         except Exception:
             log.warning("getTokenSupply failed for LP mint %s", lp_mint)
             continue
@@ -443,7 +504,7 @@ def fetch_lp_burn_data(client: httpx.Client, pairs: List[Dict[str, Any]]) -> Dic
         if pool_supply <= 0:
             continue
         try:
-            largest_res = _post_rpc(client, "getTokenLargestAccounts", [lp_mint])
+            largest_res = _post_rpc(client, "getTokenLargestAccounts", [lp_mint], cache=cache)
         except Exception:
             log.warning("getTokenLargestAccounts failed for LP mint %s", lp_mint)
             continue
@@ -452,7 +513,7 @@ def fetch_lp_burn_data(client: httpx.Client, pairs: List[Dict[str, Any]]) -> Dic
             continue
         holder_addrs = [h["address"] for h in largest]
         try:
-            owners = fetch_owners_for_token_accounts(client, holder_addrs)
+            owners = fetch_owners_for_token_accounts(client, holder_addrs, cache=cache)
         except Exception:
             owners = {}
         for h in largest:
@@ -820,64 +881,111 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
+def _build_holders(
+    client: httpx.Client,
+    mint: str,
+    mint_info: Optional[Dict[str, Any]],
+    warnings: List[str],
+    cache: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch the largest token accounts and resolve their owners into the
+    holder dicts used by scoring + bundle analysis. Shared by the full scan
+    and the /api/bundles fast path so they can't drift."""
+    holders_out: List[Dict[str, Any]] = []
+    try:
+        holders_raw = fetch_largest_accounts(client, mint, limit=20, cache=cache)
+        owners: Dict[str, str] = {}
+        if holders_raw:
+            try:
+                owners = fetch_owners_for_token_accounts(
+                    client, [h["address"] for h in holders_raw], cache=cache)
+            except Exception as e:
+                warnings.append(f"holder_owners: {e}")
+        decimals = (mint_info or {}).get("decimals") or 0
+        try:
+            supply_ui = float((mint_info or {}).get("supply") or 0)
+        except Exception:
+            supply_ui = 0.0
+        for h in holders_raw:
+            amount_raw = float(h.get("amount") or 0)
+            pct = (amount_raw / supply_ui * 100.0) if supply_ui > 0 else 0.0
+            addr = h.get("address")
+            owner = owners.get(addr, "")
+            holders_out.append({
+                "address": addr,
+                "amount": amount_raw,
+                "ui_amount_string": h.get("uiAmountString"),
+                "decimals": h.get("decimals", decimals),
+                "owner": owner,
+                "pct": round(pct, 4),
+                "label": _holder_label(owner, addr),
+            })
+    except Exception as e:
+        warnings.append(f"holders: {e}")
+    return holders_out
+
+
+def fetch_holders_only(mint: str) -> Dict[str, Any]:
+    """Lightweight holders + supply fetch for the /api/bundles fast path (F12).
+
+    Runs only the three RPC calls bundle analysis needs (mint info, largest
+    accounts, owner resolution) — no honeypot, no 75-tx volume_authenticity,
+    no deployer walk, no modifiers — and returns just {holders, mint_info,
+    token_supply, warnings}.
+    """
+    warnings: List[str] = []
+    with httpx.Client() as client:
+        rpc = SharedRpc(client)
+        mint_info: Optional[Dict[str, Any]] = None
+        try:
+            mint_info = fetch_mint_info(client, mint, cache=rpc.cache)
+        except Exception as e:
+            warnings.append(f"mint_info: {e}")
+        holders = _build_holders(client, mint, mint_info, warnings, cache=rpc.cache)
+        try:
+            token_supply = float((mint_info or {}).get("supply") or 0)
+        except Exception:
+            token_supply = 0.0
+    return {
+        "holders": holders,
+        "mint_info": mint_info,
+        "token_supply": token_supply,
+        "warnings": warnings,
+    }
+
+
 def scan_mint(mint: str, include_bundles: bool = False) -> Dict[str, Any]:
     warnings: List[str] = []
     out: Dict[str, Any] = {"mint": mint, "warnings": warnings}
     with httpx.Client() as client:
+        # Per-scan shared RPC handle: one client + one result cache reused by
+        # every fetcher and sub-analyzer so identical calls de-dupe (F2/F14).
+        rpc = SharedRpc(client)
+        cache = rpc.cache
         try:
-            out["mint_info"] = fetch_mint_info(client, mint)
+            out["mint_info"] = fetch_mint_info(client, mint, cache=cache)
         except Exception as e:
             warnings.append(f"mint_info: {e}")
             out["mint_info"] = None
         try:
-            out["token_supply"] = fetch_token_supply(client, mint)
+            out["token_supply"] = fetch_token_supply(client, mint, cache=cache)
         except Exception as e:
             warnings.append(f"token_supply: {e}")
-        holders_out: List[Dict[str, Any]] = []
-        try:
-            holders_raw = fetch_largest_accounts(client, mint, limit=20)
-            owners: Dict[str, str] = {}
-            if holders_raw:
-                try:
-                    owners = fetch_owners_for_token_accounts(
-                        client, [h["address"] for h in holders_raw])
-                except Exception as e:
-                    warnings.append(f"holder_owners: {e}")
-            decimals = (out.get("mint_info") or {}).get("decimals") or 0
-            try:
-                supply_ui = float((out.get("mint_info") or {}).get("supply") or 0)
-            except Exception:
-                supply_ui = 0.0
-            for h in holders_raw:
-                amount_raw = float(h.get("amount") or 0)
-                pct = (amount_raw / supply_ui * 100.0) if supply_ui > 0 else 0.0
-                addr = h.get("address")
-                owner = owners.get(addr, "")
-                holders_out.append({
-                    "address": addr,
-                    "amount": amount_raw,
-                    "ui_amount_string": h.get("uiAmountString"),
-                    "decimals": h.get("decimals", decimals),
-                    "owner": owner,
-                    "pct": round(pct, 4),
-                    "label": _holder_label(owner, addr),
-                })
-        except Exception as e:
-            warnings.append(f"holders: {e}")
+        holders_out = _build_holders(client, mint, out.get("mint_info"), warnings, cache=cache)
         out["holders"] = holders_out
         try:
-            out["metadata"] = fetch_metadata(client, mint)
+            out["metadata"] = fetch_metadata(client, mint, cache=cache)
         except Exception as e:
             warnings.append(f"metadata: {e}")
             out["metadata"] = None
         try:
-            out["deployer"] = fetch_deployer(client, mint)
+            out["deployer"] = fetch_deployer(client, mint, cache=cache)
         except Exception as e:
             warnings.append(f"deployer: {e}")
             out["deployer"] = None
         try:
             depl = (out.get("deployer") or {}).get("deployer") if out.get("deployer") else None
-            out["deployer_history"] = (fetch_deployer_history(client, depl) if depl else None)
+            out["deployer_history"] = (fetch_deployer_history(client, depl, cache=cache) if depl else None)
         except Exception as e:
             warnings.append(f"deployer_history: {e}")
             out["deployer_history"] = None
@@ -895,7 +1003,7 @@ def scan_mint(mint: str, include_bundles: bool = False) -> Dict[str, Any]:
         try:
             dex = out.get("dexscreener") or {}
             pairs = dex.get("pairs") or []
-            lp_burn = fetch_lp_burn_data(client, pairs)
+            lp_burn = fetch_lp_burn_data(client, pairs, cache=cache)
         except Exception as e:
             log.warning("lp_burn analysis failed: %s", e)
         out["lp_burn"] = lp_burn
@@ -905,7 +1013,7 @@ def scan_mint(mint: str, include_bundles: bool = False) -> Dict[str, Any]:
         # heuristics see fresh data.
         try:
             from services.honeypot import analyze_honeypot
-            out["honeypot"] = analyze_honeypot(mint, out)
+            out["honeypot"] = analyze_honeypot(mint, out, rpc=rpc)
         except Exception as e:
             warnings.append(f"honeypot: {e}")
             out["honeypot"] = None
@@ -921,6 +1029,7 @@ def scan_mint(mint: str, include_bundles: bool = False) -> Dict[str, Any]:
                 mint=mint,
                 dexscreener_block=dex_block,
                 pair_address=pair_addr,
+                rpc=rpc,
             )
         except Exception as e:
             warnings.append(f"volume_authenticity: {e}")
@@ -933,7 +1042,8 @@ def scan_mint(mint: str, include_bundles: bool = False) -> Dict[str, Any]:
                 from services.bundle_detector import analyze_bundles
                 mi = out.get("mint_info") or {}
                 token_supply = float(mi.get("supply") or 0)
-                out["bundles"] = analyze_bundles(holders_out, token_supply)
+                out["bundles"] = analyze_bundles(
+                    holders_out, token_supply, rpc=rpc, wallet_cap=INLINE_BUNDLE_WALLET_CAP)
             except Exception as e:
                 warnings.append(f"bundles: {e}")
                 out["bundles"] = None

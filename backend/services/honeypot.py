@@ -25,9 +25,15 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
+
+# A "caller" is just (method, params) -> result. The scanner injects its
+# shared failover+cached SharedRpc.call so honeypot's on-chain evidence reuses
+# the same client/cache as the rest of the scan; absent that we fall back to
+# the single-endpoint Helius client below.
+Caller = Callable[[str, list], Any]
 
 log = logging.getLogger("rugscan.honeypot")
 
@@ -282,13 +288,19 @@ def helius_sells_evidence(
     pool_address: str,
     lookback_seconds: int = HELIUS_SELLS_LOOKBACK_SECONDS,
     signature_limit: int = HELIUS_SIGNATURE_LIMIT,
+    caller: Optional[Caller] = None,
 ) -> Dict[str, Any]:
     """Inspect recent on-chain activity at `pool_address` and count successful
     sells of `mint` in the last `lookback_seconds`.
 
+    When `caller` is supplied (the scanner's shared failover RPC), all RPC
+    happens through it — reusing the per-scan client + cache and falling over
+    across endpoints. Without it we use the single-endpoint Helius client,
+    which requires HELIUS_API_KEY.
+
     Returns:
       {
-        ok: bool,                    # Helius reachable + responded
+        ok: bool,                    # RPC reachable + responded
         recent_sells: int,           # count of successful sells in window
         newest_sell_age_seconds: int | None,
         oldest_signature_age_seconds: int | None,
@@ -304,21 +316,33 @@ def helius_sells_evidence(
         "sampled": 0,
         "skipped_reason": None,
     }
-    if not HELIUS_RPC_URL:
+    if caller is None and not HELIUS_RPC_URL:
         out["skipped_reason"] = "helius_not_configured"
         return out
     if not pool_address:
         out["skipped_reason"] = "no_pool_address"
         return out
 
-    sig_res = _post_helius(
+    def _rpc(method: str, params: list) -> Any:
+        """Return the `result` payload regardless of which path served it.
+        The shared caller returns `result` directly; `_post_helius` wraps it
+        in the full JSON-RPC envelope, so unwrap that here."""
+        if caller is not None:
+            try:
+                return caller(method, params)
+            except Exception as e:
+                log.warning("shared rpc %s error: %s", method, e)
+                return None
+        env = _post_helius(method, params)
+        return env.get("result") if env else None
+
+    sigs = _rpc(
         "getSignaturesForAddress",
         [pool_address, {"limit": signature_limit}],
     )
-    if not sig_res:
+    if sigs is None:
         out["skipped_reason"] = "signatures_rpc_failed"
         return out
-    sigs = sig_res.get("result") or []
     if not isinstance(sigs, list) or not sigs:
         out["ok"] = True
         out["skipped_reason"] = "no_signatures"
@@ -351,7 +375,7 @@ def helius_sells_evidence(
     newest_sell_age: Optional[int] = None
     sells = 0
     for sig in recent_sigs:
-        tx_res = _post_helius(
+        tx = _rpc(
             "getTransaction",
             [
                 sig,
@@ -362,9 +386,6 @@ def helius_sells_evidence(
                 },
             ],
         )
-        if not tx_res:
-            continue
-        tx = tx_res.get("result")
         if not isinstance(tx, dict):
             continue
         out["sampled"] += 1
@@ -464,6 +485,7 @@ def analyze_honeypot(
     mint: str,
     report: Dict[str, Any],
     test_lamports: int = DEFAULT_TEST_LAMPORTS,
+    rpc: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Run honeypot analysis for `mint`.
 
@@ -507,7 +529,8 @@ def analyze_honeypot(
             # real wallets have sold this token through the pool recently.
             pair = _deepest_pair(report) or {}
             pool_address = pair.get("pairAddress") or ""
-            evidence = helius_sells_evidence(mint, pool_address)
+            caller = rpc.call if rpc is not None else None
+            evidence = helius_sells_evidence(mint, pool_address, caller=caller)
             out["strategy"] = "helius-evidence"
             out["helius_evidence"] = evidence
 

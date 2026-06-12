@@ -13,7 +13,8 @@ import logging
 import os
 import time
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Tuple
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -32,10 +33,18 @@ TEMPORAL_WINDOW_SECS = 120       # wallets first-traded within 2 min = temporal 
 FUNDING_HOPS = 3                 # max funding trace depth
 FRESH_WALLET_MAX_TXS = 35        # wallets with fewer txs than this = "fresh"
 FRESH_WALLET_MAX_AGE_SECS = 86400  # 24 h
+DEFAULT_WALLET_CAP = 50          # standalone fast-path cap (looser budget)
+MAX_WALLET_WORKERS = int(os.environ.get("BUNDLE_MAX_WORKERS", "5"))  # bounded concurrency (free-tier)
+
+# A "caller" is just (method, params) -> result. The scanner injects its
+# shared failover+cached SharedRpc.call; absent that we fall back to the local
+# single-endpoint client below.
+Caller = Callable[[str, list], Any]
 
 
 # ---------------------------------------------------------------------------
-# RPC helpers (single endpoint, minimal, separate from scanner.py)
+# RPC helpers (fallback single-endpoint client; the scanner injects a shared
+# failover client + per-scan cache via the `rpc` parameter instead).
 # ---------------------------------------------------------------------------
 
 def _rpc(client: httpx.Client, method: str, params: list) -> Any:
@@ -60,99 +69,76 @@ def _rpc(client: httpx.Client, method: str, params: list) -> Any:
 
 # ---------------------------------------------------------------------------
 # Per-wallet enrichment
+#
+# Every enrichment call goes through a `Caller` — (method, params) -> result —
+# so the scanner can inject its shared failover+cached RPC, while standalone
+# use still works against the local single-endpoint client. `_enrich_wallet`
+# does ONE oldest-signature walk per wallet and derives first-tx time, tx
+# count, AND funder from it, instead of paging the wallet's history three
+# separate times (the old hot-path cost ~3 walks × N wallets).
 # ---------------------------------------------------------------------------
 
-def _get_wallet_first_tx_time(client: httpx.Client, wallet: str) -> Optional[int]:
-    """Return blockTime of the oldest transaction for this wallet."""
+def _enrich_wallet(call: Caller, wallet: str) -> Dict[str, Any]:
+    """Single-pass enrichment for one wallet.
+
+    Walks the wallet's signature history exactly once to find the oldest tx,
+    then fetches that one transaction to identify the funder. Returns:
+        {first_tx_time, tx_count, funder}
+    All fields degrade to None/0 on any RPC failure — bundle analysis must
+    never crash a scan.
+    """
+    out: Dict[str, Any] = {"first_tx_time": None, "tx_count": 0, "funder": None}
+
+    # Single walk to the oldest page. The first page's length doubles as the
+    # (capped) tx-count approximation.
     before: Optional[str] = None
+    oldest_sig: Optional[str] = None
     oldest_time: Optional[int] = None
-    for _ in range(6):
+    first_page_len = 0
+    for page in range(6):
         params: List[Any] = [wallet, {"limit": 1000}]
         if before:
             params[1]["before"] = before
         try:
-            sigs = _rpc(client, "getSignaturesForAddress", params) or []
+            sigs = call("getSignaturesForAddress", params) or []
         except Exception:
             break
         if not sigs:
             break
+        if page == 0:
+            first_page_len = len(sigs)
         last = sigs[-1]
+        oldest_sig = last.get("signature")
         oldest_time = last.get("blockTime")
         if len(sigs) < 1000:
             break
-        before = last["signature"]
-    return oldest_time
+        before = oldest_sig
+    out["first_tx_time"] = oldest_time
+    out["tx_count"] = first_page_len
 
+    if not oldest_sig:
+        return out
 
-def _get_wallet_tx_count(client: httpx.Client, wallet: str) -> int:
-    """Approximate tx count (capped at 1000 for speed)."""
     try:
-        sigs = _rpc(client, "getSignaturesForAddress", [wallet, {"limit": 1000}]) or []
-        return len(sigs)
-    except Exception:
-        return 0
-
-
-def _get_wallet_funder(client: httpx.Client, wallet: str) -> Tuple[Optional[str], Optional[int]]:
-    """Return (funder_address, funding_blockTime) from the wallet's oldest tx."""
-    try:
-        sigs = _rpc(client, "getSignaturesForAddress",
-                    [wallet, {"limit": 1}]) or []
-        # Get oldest — walk to the last page quickly
-        before = None
-        oldest_sig = None
-        oldest_time = None
-        for _ in range(6):
-            params: List[Any] = [wallet, {"limit": 1000}]
-            if before:
-                params[1]["before"] = before
-            batch = _rpc(client, "getSignaturesForAddress", params) or []
-            if not batch:
-                break
-            last = batch[-1]
-            oldest_sig = last["signature"]
-            oldest_time = last.get("blockTime")
-            if len(batch) < 1000:
-                break
-            before = oldest_sig
-        if not oldest_sig:
-            return None, None
-        tx = _rpc(client, "getTransaction",
+        tx = call("getTransaction",
                   [oldest_sig, {"encoding": "jsonParsed",
                                 "maxSupportedTransactionVersion": 0}])
-        if not tx:
-            return None, oldest_time
-        keys = (tx.get("transaction", {}).get("message", {})
-                .get("accountKeys", []) or [])
-        funder = None
-        for k in keys:
-            if isinstance(k, dict):
-                if k.get("signer") and k.get("pubkey") != wallet:
-                    funder = k["pubkey"]
-                    break
-            elif k != wallet:
-                funder = k
-                break
-        return funder, oldest_time
     except Exception as e:
-        log.debug("funder fetch failed for %s: %s", wallet, e)
-        return None, None
-
-
-def _trace_funder_chain(client: httpx.Client, wallet: str,
-                        hops: int = FUNDING_HOPS) -> List[str]:
-    """Return a list of funding ancestors up to `hops` levels deep."""
-    chain: List[str] = []
-    current = wallet
-    seen = {wallet}
-    for _ in range(hops):
-        funder, _ = _get_wallet_funder(client, current)
-        if not funder or funder in seen:
+        log.debug("funder tx fetch failed for %s: %s", wallet, e)
+        return out
+    if not tx:
+        return out
+    keys = (tx.get("transaction", {}).get("message", {})
+            .get("accountKeys", []) or [])
+    for k in keys:
+        if isinstance(k, dict):
+            if k.get("signer") and k.get("pubkey") != wallet:
+                out["funder"] = k["pubkey"]
+                break
+        elif k != wallet:
+            out["funder"] = k
             break
-        chain.append(funder)
-        seen.add(funder)
-        current = funder
-    return chain
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -295,18 +281,27 @@ def _score_cluster(
 def analyze_bundles(
     holders: List[Dict[str, Any]],
     token_supply: float,
+    rpc: Optional[Any] = None,
+    wallet_cap: int = DEFAULT_WALLET_CAP,
 ) -> Dict[str, Any]:
     """
     Given a list of holder dicts (address, amount, pct, label, owner),
     return a BRI report matching trench.bot's output structure.
+
+    `rpc` is the scanner's SharedRpc (failover client + per-scan cache). When
+    supplied, every wallet enrichment call reuses it; otherwise we open a local
+    single-endpoint client. `wallet_cap` bounds how many top wallet holders we
+    enrich (the inline scan path passes a tighter cap than the standalone fast
+    path) — wallet enrichment is the dominant cost, so the cap is the main
+    latency lever.
     """
     # Only analyze real wallet holders (skip LP, burn addresses)
     wallet_holders = [
         h for h in holders
         if h.get("label") == "wallet" and h.get("address")
     ]
-    # Cap at top 50 wallets for performance
-    wallet_holders = wallet_holders[:50]
+    # Cap at the top `wallet_cap` wallets — they carry the coordination signal.
+    wallet_holders = wallet_holders[:max(0, wallet_cap)]
     wallets = [h["address"] for h in wallet_holders]
 
     if len(wallets) < 2:
@@ -319,27 +314,37 @@ def analyze_bundles(
     wallet_tx_counts: Dict[str, int] = {}
     wallet_first_times: Dict[str, Optional[int]] = {}
 
-    with httpx.Client() as client:
-        for w in wallets:
-            try:
-                first_time = _get_wallet_first_tx_time(client, w)
-                wallet_first_times[w] = first_time
-                # Use first tx time as "activity start" for temporal clustering
-                wallet_times[w] = first_time
-            except Exception:
-                wallet_times[w] = None
-                wallet_first_times[w] = None
+    # Resolve the Caller. With a shared rpc we reuse its failover client +
+    # cache; without one we open a local single-endpoint client just for this
+    # call and bind it into the caller closure.
+    local_client: Optional[httpx.Client] = None
+    if rpc is not None:
+        call: Caller = rpc.call
+    else:
+        local_client = httpx.Client()
+        def call(method: str, params: list) -> Any:  # noqa: E306
+            return _rpc(local_client, method, params)
 
+    try:
+        # Bounded concurrency: enrich wallets in parallel but cap workers so we
+        # stay friendly to free-tier RPC rate limits. The shared httpx.Client
+        # is safe for concurrent requests, and the per-scan cache de-dupes any
+        # repeated (method, params) across threads.
+        def _do(w: str) -> Tuple[str, Dict[str, Any]]:
             try:
-                funder, _ = _get_wallet_funder(client, w)
-                wallet_funders[w] = funder
+                return w, _enrich_wallet(call, w)
             except Exception:
-                wallet_funders[w] = None
+                return w, {"first_tx_time": None, "tx_count": 0, "funder": None}
 
-            try:
-                wallet_tx_counts[w] = _get_wallet_tx_count(client, w)
-            except Exception:
-                wallet_tx_counts[w] = 0
+        with ThreadPoolExecutor(max_workers=max(1, MAX_WALLET_WORKERS)) as pool:
+            for w, info in pool.map(_do, wallets):
+                wallet_first_times[w] = info.get("first_tx_time")
+                wallet_times[w] = info.get("first_tx_time")
+                wallet_funders[w] = info.get("funder")
+                wallet_tx_counts[w] = info.get("tx_count") or 0
+    finally:
+        if local_client is not None:
+            local_client.close()
 
     # Build clusters
     temporal_clusters = _build_temporal_clusters(wallet_times)
