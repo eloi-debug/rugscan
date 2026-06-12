@@ -80,16 +80,17 @@ def _post_rpc(client: httpx.Client, method: str, params: list) -> Any:
     last_err: Optional[Exception] = None
     body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     for endpoint in RPC_ENDPOINTS:
-        skip = False
         for attempt in range(MAX_RPC_ATTEMPTS):
             try:
                 r = client.post(endpoint, json=body, timeout=HTTP_TIMEOUT,
                                 headers={"Content-Type": "application/json"})
                 if r.status_code in (429, 503):
+                    last_err = RuntimeError(f"{endpoint} http {r.status_code} for {method}")
                     time.sleep(1.5 + 1.0 * attempt)
                     continue
                 if r.status_code in (401, 403):
-                    skip = True
+                    # Endpoint rejects us — no retry helps; try the next one.
+                    last_err = RuntimeError(f"{endpoint} http {r.status_code} for {method}")
                     break
                 r.raise_for_status()
                 data = r.json()
@@ -97,7 +98,6 @@ def _post_rpc(client: httpx.Client, method: str, params: list) -> Any:
                     err = data["error"]
                     if _is_blocked(err):
                         last_err = RuntimeError(f"{endpoint} blocks {method}: {err}")
-                        skip = True
                         break
                     if _is_rate_limit(err):
                         last_err = RuntimeError(f"rate-limited {endpoint}: {err}")
@@ -109,9 +109,9 @@ def _post_rpc(client: httpx.Client, method: str, params: list) -> Any:
                 last_err = e
                 time.sleep(0.6 + 0.5 * attempt)
                 continue
-        if skip:
-            continue
-        raise RuntimeError(f"All RPC endpoints failed for {method}: {last_err}")
+        # Inner loop exhausted (timeout / 429 / 401-403 / blocked) — fall
+        # through to the next endpoint instead of failing the whole scan.
+    raise RuntimeError(f"All RPC endpoints failed for {method}: {last_err}")
 
 def _get_json(client: httpx.Client, url: str, attempt: int = 0) -> Optional[Any]:
     try:
