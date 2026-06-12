@@ -567,6 +567,26 @@ class RiskCheck:
     unlocked_pct: Optional[float] = None
     locker: Optional[str] = None
 
+
+# Intended full weight of each scoring dimension *regardless of outcome*. An
+# `unknown` check carries weight 0 in the score math (so it neither earns nor
+# dilutes), but it still represents a dimension we WANTED to verify. `coverage`
+# (F11/F16) divides the weight we actually verified by the full intended weight
+# of every dimension we attempted, so a confident 8-check score is
+# distinguishable from a thin 3-check one carrying the same number.
+CHECK_FULL_WEIGHTS: Dict[str, int] = {
+    "mint_authority": 20,
+    "freeze_authority": 15,
+    "metadata_immutable": 10,
+    "top_holders": 15,
+    "liquidity": 15,
+    "lp_burn": 15,
+    "deployer_rep": 5,
+    "honeypot": 15,
+    "volume_authenticity": 15,
+    "bundle_coordination": 15,
+}
+
 def _holder_label(owner: Optional[str], address: str) -> str:
     target = owner or address
     if not target:
@@ -669,9 +689,14 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
             unlocked_pct=float(lp_data.get("unlocked_pct") or 0),
             locker=locker))
     else:
+        # F10: a genuinely unverifiable LP status earns ZERO credit (neutral),
+        # not half. "Unverified" must not read as "partially locked" — that
+        # would softly inflate the score on exactly the dimension rugs exploit.
+        # Weight 0 keeps it out of the numerator; `coverage` below records that
+        # this dimension went unverified so a thin score is distinguishable.
         checks.append(RiskCheck(
-            "lp_burn", "Liquidity Burn/Lock", "warn",
-            "Unable to verify — treat as unverified.", 15))
+            "lp_burn", "Liquidity Burn/Lock", "unknown",
+            "Unable to verify LP burn/lock — treated as unverified (no credit).", 0))
     deployer = report.get("deployer") or {}
     history = report.get("deployer_history") or {}
     init_hits = (history or {}).get("initialize_mint_in_sample", 0) or 0
@@ -780,14 +805,26 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
 
     earned = 0
     max_score = 0
+    # Coverage accounting (F11/F16): for every check we attempted, sum its full
+    # intended weight; separately sum the full weight of the checks that came
+    # back with real data (status != "unknown"). The ratio is surfaced as
+    # `coverage` so consumers can deprioritize thinly-sourced scores. This does
+    # NOT change the score math — it only adds transparency.
+    verified_weight = 0
+    possible_weight = 0
     for c in checks:
         max_score += c.weight
         if c.status == "pass":
             earned += c.weight
         elif c.status == "warn":
             earned += int(c.weight * 0.5)
+        full_w = CHECK_FULL_WEIGHTS.get(c.id, c.weight)
+        possible_weight += full_w
+        if c.status != "unknown":
+            verified_weight += full_w
     base_pct = int(round((earned / max_score) * 100)) if max_score else 0
     base_pct = max(0, min(100, base_pct))
+    coverage = round(verified_weight / possible_weight, 3) if possible_weight else 0.0
 
     # ------------------------------------------------------------------
     # Risk modifiers (F1/F2/F4). Each modifier subtracts `penalty` points
@@ -870,6 +907,11 @@ def compute_risk(report: Dict[str, Any]) -> Dict[str, Any]:
         "max_score": 100,
         "label": label,
         "top_holders_pct": round(top_pct, 2) if top_pct is not None else None,
+        # Score confidence (F11/F16): fraction of the full intended check weight
+        # that was actually verified (0.0–1.0). A 90 at coverage 0.9 is far more
+        # trustworthy than a 90 at coverage 0.4. Additive — does not change the
+        # score; consumers may deprioritize low-coverage tokens.
+        "coverage": coverage,
         "checks": [asdict(c) for c in checks],
         "risk_modifiers": modifiers,
         # Surface the MSIS×VA combined-cap decision for observability.
