@@ -363,9 +363,66 @@ def test_bcvs_plus_ceber_plus_msis_penalties_stack():
         assert key in out["risk_modifiers"], (key, out["risk_modifiers"])
 
 
+# ---------------------------------------------------------------------------
+# B9 (F10/F11/F16): LP-unverifiable neutrality + coverage transparency
+# ---------------------------------------------------------------------------
+
+def test_lp_unverifiable_is_neutral_not_half_credit():
+    """An unverifiable LP status must be `unknown` weight 0 (no credit), not a
+    half-credit `warn` weight 15."""
+    report = dict(CLEAN_REPORT)
+    report["lp_burn"] = {"available": False}
+    out = compute_risk(report)
+    lp = _check(out["checks"], "lp_burn")
+    assert lp is not None, out
+    assert lp["status"] == "unknown", lp
+    assert lp["weight"] == 0, lp
+
+
+def test_lp_unverifiable_does_not_inflate_clean_score():
+    """Dropping LP verification should not LOWER the score below 100 (weight 0
+    keeps it out of the denominator) — and must not raise it either."""
+    report = dict(CLEAN_REPORT)
+    report["lp_burn"] = {"available": False}
+    out = compute_risk(report)
+    assert out["score"] == 100, out
+
+
+def test_coverage_full_when_all_checks_have_data():
+    out = compute_risk(CLEAN_REPORT)
+    assert out["coverage"] == 1.0, out["coverage"]
+
+
+def test_coverage_drops_when_dimensions_unknown():
+    """Knock out LP (unverifiable) + metadata (missing) + VA (skipped). Coverage
+    must drop below 1.0 by exactly their share of the full intended weight."""
+    report = dict(CLEAN_REPORT)
+    report["lp_burn"] = {"available": False}          # 15 of 135
+    report["metadata"] = {"exists": False}            # 10 of 135
+    report["volume_authenticity"] = {"ok": False, "skipped_reason": "too few swaps"}  # 15 of 135
+    out = compute_risk(report)
+    assert out["coverage"] < 1.0, out["coverage"]
+    # Full intended weight across the 10 attempted checks = 140. LP (15),
+    # metadata (10) and VA (15) come back unknown → verified = 140-40 = 100.
+    assert abs(out["coverage"] - round(100 / 140, 3)) < 0.01, out["coverage"]
+
+
+def test_coverage_is_additive_and_does_not_change_score():
+    """Coverage is transparency only — the score for a fully-covered clean
+    token is unchanged and `coverage` is just an extra key."""
+    out = compute_risk(CLEAN_REPORT)
+    assert out["score"] == out["base_score"] == 100, out
+    assert "coverage" in out, out
+
+
 TESTS = [
     test_clean_token_scores_100,
     test_dirty_token_loses_three_x_15_points,
+    test_lp_unverifiable_is_neutral_not_half_credit,
+    test_lp_unverifiable_does_not_inflate_clean_score,
+    test_coverage_full_when_all_checks_have_data,
+    test_coverage_drops_when_dimensions_unknown,
+    test_coverage_is_additive_and_does_not_change_score,
     test_volume_authenticity_warn_for_unknown_band,
     test_volume_authenticity_skipped_doesnt_move_score,
     test_volume_authenticity_missing_doesnt_break,
