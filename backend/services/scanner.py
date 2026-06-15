@@ -341,10 +341,11 @@ def fetch_deployer(client: httpx.Client, mint: str,
             cache=cache)
     except Exception:
         return {"deployer": None, "first_signature": oldest_sig, "block_time": oldest_block_time}
-    if not tx:
+    if not isinstance(tx, dict):
         return {"deployer": None, "first_signature": oldest_sig, "block_time": oldest_block_time}
-    msg = tx.get("transaction", {}).get("message", {})
-    keys = msg.get("accountKeys", []) or []
+    transaction = tx.get("transaction")
+    msg = transaction.get("message") if isinstance(transaction, dict) else None
+    keys = (msg.get("accountKeys") if isinstance(msg, dict) else None) or []
     deployer: Optional[str] = None
     for k in keys:
         if isinstance(k, dict):
@@ -375,20 +376,25 @@ def fetch_deployer_history(client: httpx.Client, deployer: str, max_check: int =
     sample = sigs[:5]
     initialize_hits = 0
     for s in sample:
+        sig = s.get("signature") if isinstance(s, dict) else s
+        if not isinstance(sig, str):
+            continue
         try:
             tx = _post_rpc(
                 client, "getTransaction",
-                [s["signature"], {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}],
+                [sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}],
                 cache=cache)
         except Exception:
             continue
-        if not tx:
+        if not isinstance(tx, dict):
             continue
-        instructions = (tx.get("transaction", {}).get("message", {})
-                        .get("instructions", []) or [])
+        transaction = tx.get("transaction")
+        message = transaction.get("message") if isinstance(transaction, dict) else None
+        instructions = (message.get("instructions") if isinstance(message, dict) else None) or []
         for ix in instructions:
-            t = ix.get("parsed", {}).get("type") if isinstance(ix, dict) else None
-            if t and "InitializeMint" in t:
+            parsed = ix.get("parsed") if isinstance(ix, dict) else None
+            t = parsed.get("type") if isinstance(parsed, dict) else None
+            if isinstance(t, str) and "InitializeMint" in t:
                 initialize_hits += 1
                 break
     return {"checked": len(sigs), "sampled": len(sample), "initialize_mint_in_sample": initialize_hits}
