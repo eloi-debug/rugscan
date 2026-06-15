@@ -70,8 +70,13 @@ HELIUS_RPC_URL = (
     else ""
 )
 
-# Locked decisions:
-SAMPLE_LIMIT = int(os.environ.get("VOLAUTH_SAMPLE_LIMIT", "200"))
+# Inline sample size. Dropped 200 -> 75: the CV/symmetry/concentration
+# signals saturate well before 200 samples, and 200 serial getTransaction
+# calls on every full scan was a dominant latency term (F4). MIN_INSPECTED
+# (30) still gates the per-swap sub-scores, so confidence is unchanged for
+# pools with fewer than 75 swaps. Override with VOLAUTH_SAMPLE_LIMIT for an
+# opt-in deep mode.
+SAMPLE_LIMIT = int(os.environ.get("VOLAUTH_SAMPLE_LIMIT", "75"))
 MIN_INSPECTED_FOR_PER_SWAP = int(os.environ.get("VOLAUTH_MIN_INSPECTED", "30"))
 RPC_TIMEOUT_SEC = float(os.environ.get("VOLAUTH_RPC_TIMEOUT", "12"))
 
@@ -279,22 +284,37 @@ def fetch_recent_swaps(
     pool_address: str,
     mint: str,
     limit: int = SAMPLE_LIMIT,
+    rpc: Optional[Any] = None,
 ) -> Tuple[List[Swap], Optional[str]]:
     """Pull up to `limit` swaps from the pool. Returns (swaps, error_reason).
     On any failure swaps is [] and error_reason is set.
+
+    When `rpc` (the scanner's SharedRpc) is supplied, all RPC goes through its
+    failover client + per-scan cache; otherwise we use the single-endpoint
+    Helius client, which requires HELIUS_API_KEY.
     """
-    if not HELIUS_RPC_URL:
+    if rpc is None and not HELIUS_RPC_URL:
         return [], "helius_not_configured"
     if not pool_address:
         return [], "no_pool_address"
 
-    sig_res = _post_helius(
+    def _rpc(method: str, params: list) -> Any:
+        """Return the `result` payload regardless of which path served it."""
+        if rpc is not None:
+            try:
+                return rpc.call(method, params)
+            except Exception as e:
+                log.warning("volauth shared rpc %s error: %s", method, e)
+                return None
+        env = _post_helius(method, params)
+        return env.get("result") if env else None
+
+    sigs = _rpc(
         "getSignaturesForAddress",
         [pool_address, {"limit": min(limit, 1000)}],
     )
-    if not sig_res:
+    if sigs is None:
         return [], "signatures_rpc_failed"
-    sigs = sig_res.get("result") or []
     if not isinstance(sigs, list) or not sigs:
         return [], "no_signatures"
 
@@ -304,7 +324,7 @@ def fetch_recent_swaps(
     swaps: List[Swap] = []
     for s in sigs:
         sig = s.get("signature")
-        tx_res = _post_helius(
+        tx = _rpc(
             "getTransaction",
             [
                 sig,
@@ -315,9 +335,6 @@ def fetch_recent_swaps(
                 },
             ],
         )
-        if not tx_res:
-            continue
-        tx = tx_res.get("result")
         if not isinstance(tx, dict):
             continue
         sw = _parse_swap(tx, pool_address, mint)
@@ -600,6 +617,7 @@ def analyze(
     dexscreener_block: Dict[str, Any],
     pair_address: Optional[str] = None,
     swaps: Optional[List[Swap]] = None,
+    rpc: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Top-level entry. `swaps` is injectable for tests; in production we
     fetch from Helius when None.
@@ -633,7 +651,8 @@ def analyze(
 
     skipped_reason: Optional[str] = None
     if swaps is None:
-        swaps, skipped_reason = fetch_recent_swaps(pair_address, mint, limit=SAMPLE_LIMIT)
+        swaps, skipped_reason = fetch_recent_swaps(
+            pair_address, mint, limit=SAMPLE_LIMIT, rpc=rpc)
 
     inspected = len(swaps or [])
 

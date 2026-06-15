@@ -41,10 +41,18 @@ FIB_RATIOS: Dict[str, float] = {
     "fib_786": 0.786,
 }
 
-# Minimum impulse magnitude — without a meaningful range, retracement
-# percentages are meaningless. 5% from low to high is a small but real move
-# for a typical low-cap memecoin and well above DexScreener's price noise.
-MIN_IMPULSE_PCT = 5.0
+# An impulse below this magnitude is treated as a "failed swing" — a Fib
+# drawn on too-small a leg, typical of ranging markets. This is the bar
+# between "healthy retrace setup" and "don't trust the levels".
+FAILED_SWING_IMPULSE_PCT = 8.0
+
+# Minimum impulse magnitude to draw a swing / register an entry at all.
+# Must be >= FAILED_SWING_IMPULSE_PCT: an impulse in the old 5–8% band passed
+# this entry gate and was then retroactively labeled a `failed_swing` on
+# invalidation, emitting a self-contradictory entry+failed-swing pair. Pinning
+# the entry gate to the failed-swing threshold guarantees any leg long enough
+# to act on is also long enough to trust.
+MIN_IMPULSE_PCT = FAILED_SWING_IMPULSE_PCT
 
 # How many of the most recent samples we evaluate as the "pullback" leg
 # when checking volume confirmation.
@@ -57,12 +65,6 @@ MIN_SELL_VOLUME_DECLINE_PCT = 30.0
 # Buy volume must rise by at least this percent on the latest sample
 # vs the immediately prior one for strict-mode confirmation.
 MIN_BUY_VOLUME_INCREASE_PCT = 10.0
-
-# An impulse below this magnitude is treated as a "failed swing" — a Fib
-# drawn on too-small a leg, typical of ranging markets. Higher than the
-# MIN_IMPULSE_PCT cutoff (which is the bar to draw a swing at all); this is
-# the bar between "healthy retrace setup" and "don't trust the levels".
-FAILED_SWING_IMPULSE_PCT = 8.0
 
 
 # ---------------------------------------------------------------------------

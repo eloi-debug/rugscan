@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 
 load_dotenv()  # load /app/backend/.env
 
-from services.scanner import scan_mint  # noqa: E402
+from services.scanner import fetch_holders_only, scan_mint  # noqa: E402
 from services.bundle_detector import analyze_bundles  # noqa: E402
 from services.liquidity_watcher import (  # noqa: E402
     REGISTRY as LIQUIDITY_REGISTRY,
@@ -309,14 +309,19 @@ def bundles_only(mint: str) -> Dict[str, Any]:
     log.info("bundles-only request mint=%s", mint)
     t0 = time.time()
     try:
-        # Get holders via standard scan (cached if recent)
+        # F12 fast path: reuse a recent full scan's holders if we have one
+        # cached, otherwise fetch ONLY holders + supply (3 RPC calls) instead
+        # of paying for a full scan (honeypot, 75-tx volume_authenticity,
+        # deployer walk, metadata, modifiers) just to read the holder list.
         base = _cache_get(_cache, mint, CACHE_TTL)
-        if not base:
-            base = scan_mint(mint, include_bundles=False)
-            _cache_set(_cache, mint, base)
-        holders = base.get("holders") or []
-        mi = base.get("mint_info") or {}
-        token_supply = float(mi.get("supply") or 0)
+        if base:
+            holders = base.get("holders") or []
+            mi = base.get("mint_info") or {}
+            token_supply = float(mi.get("supply") or 0)
+        else:
+            light = fetch_holders_only(mint)
+            holders = light.get("holders") or []
+            token_supply = float(light.get("token_supply") or 0)
         bri_report = analyze_bundles(holders, token_supply)
     except Exception as exc:
         log.exception("bundles_only failed for %s: %s", mint, exc)
