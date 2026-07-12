@@ -38,6 +38,7 @@ from services.liquidity_watcher import (  # noqa: E402
     _fetch_best_solana_pair,
 )
 from services import alert_log, positions_db, position_tracker  # noqa: E402
+from core.api import router as multichain_router  # noqa: E402
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -56,6 +57,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Canonical multi-chain route: GET /scan?chain=<chain>&token=<address>.
+# The legacy /api/* Solana routes below are unchanged and remain the default
+# path for existing callers; this router only adds the new entry point.
+app.include_router(multichain_router)
 
 CACHE_TTL = int(os.environ.get("CACHE_TTL_SECONDS", "60"))
 BUNDLE_CACHE_TTL = int(os.environ.get("BUNDLE_CACHE_TTL_SECONDS", "120"))
