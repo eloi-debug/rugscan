@@ -3,26 +3,45 @@ import { Search, ScanLine, LoaderCircle, History } from "lucide-react";
 import { Input } from "./ui/input";
 import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
+import { ChainSelector } from "./ChainSelector";
+import { validateTokenAddress } from "../lib/chainValidation";
 import { shortAddr } from "../lib/utils";
 
-const BASE58_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-
-const SUGGESTIONS = [
+const SOLANA_SUGGESTIONS = [
   { mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", symbol: "USDC" },
   { mint: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263", symbol: "BONK" },
   { mint: "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr", symbol: "POPCAT" },
   { mint: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN", symbol: "JUP" },
 ];
 
-export function MintScanner({ onScan, scanning, onOpenRecents, recent = [], compact = false }) {
+const ROBINHOOD_SUGGESTIONS = [
+  { mint: "0x322F0929c4625eD5bAd873c95208D54E1c003b2d", symbol: "TSLA" },
+  { mint: "0x5a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b", symbol: "NVDA" },
+];
+
+export function MintScanner({
+  onScan,
+  scanning,
+  onOpenRecents,
+  recent = [],
+  compact = false,
+  chain,
+  onChainChange,
+}) {
   const [value, setValue] = React.useState("");
   const [error, setError] = React.useState("");
+
+  // Clear input + error when chain changes
+  React.useEffect(() => {
+    setError("");
+  }, [chain]);
 
   const submit = (e) => {
     e?.preventDefault?.();
     const v = value.trim();
-    if (!BASE58_RE.test(v)) {
-      setError("Please enter a valid Solana mint address.");
+    const err = validateTokenAddress(v, chain);
+    if (err) {
+      setError(err);
       return;
     }
     setError("");
@@ -35,9 +54,40 @@ export function MintScanner({ onScan, scanning, onOpenRecents, recent = [], comp
     onScan?.(mint);
   };
 
+  const suggestions =
+    chain === "robinhood" ? ROBINHOOD_SUGGESTIONS : SOLANA_SUGGESTIONS;
+
+  const placeholder =
+    chain === "solana"
+      ? "Paste a Solana token mint address…"
+      : "Paste a token contract address (0x…)";
+
+  // Validate on each keystroke for inline feedback (only after first submit attempt)
+  const handleChange = (e) => {
+    setValue(e.target.value);
+    if (error) {
+      const err = validateTokenAddress(e.target.value.trim(), chain);
+      setError(err || "");
+    }
+  };
+
+  const isValid = !validateTokenAddress(value.trim(), chain);
+
   return (
     <form onSubmit={submit} className="w-full" data-testid="mint-scanner">
       <div className="flex flex-col sm:flex-row gap-2">
+        {/* Chain selector */}
+        <ChainSelector
+          value={chain}
+          onChange={(c) => {
+            onChainChange?.(c);
+            setValue("");
+            setError("");
+          }}
+          disabled={scanning}
+        />
+
+        {/* Token address input */}
         <div className="relative flex-1">
           <Search
             size={16}
@@ -45,8 +95,8 @@ export function MintScanner({ onScan, scanning, onOpenRecents, recent = [], comp
           />
           <Input
             value={value}
-            onChange={(e) => setValue(e.target.value)}
-            placeholder="Paste a Solana token mint address…"
+            onChange={handleChange}
+            placeholder={placeholder}
             spellCheck={false}
             autoCorrect="off"
             autoCapitalize="none"
@@ -54,9 +104,10 @@ export function MintScanner({ onScan, scanning, onOpenRecents, recent = [], comp
             data-testid="mint-scanner-input"
           />
         </div>
+
         <Button
           type="submit"
-          disabled={scanning}
+          disabled={scanning || !value.trim()}
           size={compact ? "md" : "lg"}
           data-testid="mint-scanner-scan-button"
           className="min-w-[130px]"
@@ -73,6 +124,7 @@ export function MintScanner({ onScan, scanning, onOpenRecents, recent = [], comp
             </>
           )}
         </Button>
+
         {onOpenRecents ? (
           <Button
             type="button"
@@ -93,6 +145,7 @@ export function MintScanner({ onScan, scanning, onOpenRecents, recent = [], comp
           </Button>
         ) : null}
       </div>
+
       {error ? (
         <p
           className="mt-2 text-xs text-[hsl(var(--danger))]"
@@ -101,10 +154,11 @@ export function MintScanner({ onScan, scanning, onOpenRecents, recent = [], comp
           {error}
         </p>
       ) : null}
+
       {!compact ? (
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <span className="text-xs text-[hsl(var(--muted))]">Try:</span>
-          {SUGGESTIONS.map((s) => (
+          {suggestions.map((s) => (
             <button
               key={s.mint}
               type="button"

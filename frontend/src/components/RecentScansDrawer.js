@@ -11,6 +11,31 @@ import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
 import { shortAddr, timeAgo } from "../lib/utils";
 import { cn } from "../lib/utils";
+import { chainLabel } from "../lib/chainValidation";
+
+const CHAIN_COLORS = {
+  solana: "bg-[#9945FF]",
+  robinhood: "bg-[#00C805]",
+  eth: "bg-[#627EEA]",
+  base: "bg-[#0052FF]",
+  bsc: "bg-[#F3BA2F]",
+  tron: "bg-[#FF0013]",
+  ton: "bg-[#0088CC]",
+  hyperliquid: "bg-[#00E5BE]",
+};
+
+function ChainChip({ chain }) {
+  const dot = CHAIN_COLORS[chain] || "bg-[hsl(var(--muted))]";
+  return (
+    <span
+      data-testid="recent-chain-chip"
+      className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded border border-[hsl(var(--border))] bg-[hsl(var(--bg-elev-1))] text-[hsl(var(--muted))]"
+    >
+      <span className={cn("h-1.5 w-1.5 rounded-full inline-block", dot)} />
+      {chainLabel(chain || "solana")}
+    </span>
+  );
+}
 
 function labelVariant(label) {
   if (label === "Good") return "success";
@@ -47,10 +72,10 @@ export function RecentScansDrawer({ open, onOpenChange, items, onPick, onClear }
           {items?.length ? (
             <ul className="space-y-1.5">
               {items.map((it) => (
-                <li key={it.mint}>
+                <li key={`${it.chain || "solana"}-${it.mint}`}>
                   <button
                     type="button"
-                    onClick={() => onPick?.(it.mint)}
+                    onClick={() => onPick?.(it.mint, it.chain || "solana")}
                     className={cn(
                       "w-full text-left rounded-md border border-[hsl(var(--border))] bg-[hsl(var(--bg-elev-2))] hover:bg-[hsl(var(--bg-elev-1))] hover:border-[hsl(var(--primary)/0.4)] transition-colors px-3 py-2.5"
                     )}
@@ -76,8 +101,11 @@ export function RecentScansDrawer({ open, onOpenChange, items, onPick, onClear }
                               {it.symbol ? `· ${it.symbol}` : ""}
                             </span>
                           </div>
-                          <div className="text-[11px] font-mono text-[hsl(var(--muted))] truncate">
-                            {shortAddr(it.mint, 8, 8)}
+                          <div className="flex items-center gap-1.5 mt-0.5">
+                            <ChainChip chain={it.chain || "solana"} />
+                            <span className="text-[11px] font-mono text-[hsl(var(--muted))] truncate">
+                              {shortAddr(it.mint, 6, 6)}
+                            </span>
                           </div>
                         </div>
                       </div>
@@ -103,7 +131,7 @@ export function RecentScansDrawer({ open, onOpenChange, items, onPick, onClear }
             </ul>
           ) : (
             <div className="py-12 text-center text-sm text-[hsl(var(--muted))]">
-              No scans yet. Paste a Solana mint address and hit Scan.
+              No scans yet. Select a chain, paste an address, and hit Scan.
             </div>
           )}
         </SheetBody>

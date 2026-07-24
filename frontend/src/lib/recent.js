@@ -1,4 +1,4 @@
-const KEY = "rugscan_recent_scans_v1";
+const KEY = "rugscan_recent_scans_v2";
 const MAX = 20;
 
 export function loadRecent() {
@@ -17,6 +17,7 @@ export function saveRecent(entry) {
   const list = loadRecent().filter((e) => e.mint !== entry.mint);
   list.unshift({
     mint: entry.mint,
+    chain: entry.chain || "solana",
     name: entry.name || "",
     symbol: entry.symbol || "",
     logo: entry.logo || "",

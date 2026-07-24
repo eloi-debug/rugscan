@@ -1,6 +1,6 @@
 import React from "react";
 import { motion } from "framer-motion";
-import { ShieldCheck, ShieldAlert, ShieldX, Zap, Github } from "lucide-react";
+import { ShieldCheck, ShieldAlert, ShieldX, Zap } from "lucide-react";
 import { toast } from "sonner";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { Toaster } from "./components/ui/sonner";
@@ -25,10 +25,12 @@ import { MsisCard } from "./components/MsisCard";
 import { CmssCard } from "./components/CmssCard";
 import { LiquidityBleedDashboard } from "./components/LiquidityBleedDashboard";
 import { PositionsPanel } from "./components/PositionsPanel";
-import { scanMint } from "./lib/api";
+import { RwaSignals } from "./components/RwaSignals";
+import { scanToken } from "./lib/api";
 import { loadRecent, saveRecent, clearRecent } from "./lib/recent";
+import { chainLabel } from "./lib/chainValidation";
 
-function TopBar({ onOpenRecents, recentCount }) {
+function TopBar({ onOpenRecents, recentCount, chain }) {
   return (
     <header className="sticky top-0 z-30 backdrop-blur bg-[hsl(var(--bg)/0.75)] border-b border-[hsl(var(--border))]">
       <div className="container mx-auto px-4 sm:px-6 max-w-[1200px] h-14 flex items-center justify-between">
@@ -39,7 +41,9 @@ function TopBar({ onOpenRecents, recentCount }) {
           <span className="font-semibold tracking-tight text-base">
             Rug<span className="text-[hsl(var(--primary))]">Scan</span>
           </span>
-          <Badge variant="muted" className="hidden sm:inline-flex">solana</Badge>
+          <Badge variant="muted" className="hidden sm:inline-flex">
+            {chainLabel(chain || "solana")}
+          </Badge>
         </a>
         <button
           type="button"
@@ -54,7 +58,8 @@ function TopBar({ onOpenRecents, recentCount }) {
   );
 }
 
-function HeroSummary() {
+function HeroSummary({ chain }) {
+  const isSolana = !chain || chain === "solana";
   return (
     <div className="text-center pt-10 sm:pt-14 pb-6 sm:pb-8">
       <motion.h1
@@ -63,27 +68,30 @@ function HeroSummary() {
         transition={{ duration: 0.45, ease: "easeOut" }}
         className="text-4xl sm:text-5xl lg:text-6xl font-semibold tracking-tight"
       >
-        Solana Token <span className="text-[hsl(var(--primary))]">Risk Scanner</span>
+        {chainLabel(chain || "solana")} Token{" "}
+        <span className="text-[hsl(var(--primary))]">Risk Scanner</span>
       </motion.h1>
       <p className="mt-3 text-sm sm:text-base text-[hsl(var(--muted))] max-w-2xl mx-auto">
-        Paste any SPL mint address to inspect on-chain authorities,
-        holder concentration, DEX liquidity, deployer reputation,
-        and a 0–100 safety score.
+        {isSolana
+          ? "Paste any SPL mint address to inspect on-chain authorities, holder concentration, DEX liquidity, deployer reputation, and a 0–100 safety score."
+          : `Paste a ${chainLabel(chain)} contract address to inspect ownership, liquidity, deployer history, and get a 0–100 safety score.`}
       </p>
-      <ul className="mt-6 flex flex-wrap items-center justify-center gap-2 text-[11px] uppercase tracking-wider text-[hsl(var(--muted))]">
-        {[
-          ["mint authority", "success"],
-          ["freeze authority", "success"],
-          ["metadata mutability", "warning"],
-          ["holder concentration", "primary"],
-          ["dex liquidity", "primary"],
-          ["deployer reputation", "warning"],
-        ].map(([t, v]) => (
-          <li key={t}>
-            <Badge variant={v}>{t}</Badge>
-          </li>
-        ))}
-      </ul>
+      {isSolana && (
+        <ul className="mt-6 flex flex-wrap items-center justify-center gap-2 text-[11px] uppercase tracking-wider text-[hsl(var(--muted))]">
+          {[
+            ["mint authority", "success"],
+            ["freeze authority", "success"],
+            ["metadata mutability", "warning"],
+            ["holder concentration", "primary"],
+            ["dex liquidity", "primary"],
+            ["deployer reputation", "warning"],
+          ].map(([t, v]) => (
+            <li key={t}>
+              <Badge variant={v}>{t}</Badge>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }
@@ -112,7 +120,8 @@ function WarningsBanner({ warnings }) {
   );
 }
 
-function Footer() {
+function Footer({ chain }) {
+  const isSolana = !chain || chain === "solana";
   return (
     <footer className="mt-16 border-t border-[hsl(var(--border))]">
       <div className="container mx-auto px-4 sm:px-6 max-w-[1200px] py-6 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11px] text-[hsl(var(--muted))]">
@@ -120,63 +129,77 @@ function Footer() {
           RugScan is informational only. The score is heuristic — it is NOT
           financial or legal advice. Always do your own research.
         </span>
-        <span className="font-mono">solana mainnet · public RPC + Helius · DexScreener · Jupiter v2</span>
+        <span className="font-mono">
+          {isSolana
+            ? "solana mainnet · public RPC + Helius · DexScreener · Jupiter v2"
+            : `${chainLabel(chain)} · Blockscout · Uniswap V2/V3/V4 · DexScreener`}
+        </span>
       </div>
     </footer>
   );
 }
 
 export default function App() {
+  const [chain, setChain] = React.useState("solana");
   const [scanning, setScanning] = React.useState(false);
   const [report, setReport] = React.useState(null);
   const [error, setError] = React.useState("");
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [recent, setRecent] = React.useState(() => loadRecent());
 
-  // Read ?mint= on first load
+  // Read ?mint= / ?token= + ?chain= on first load
   React.useEffect(() => {
     const url = new URL(window.location.href);
-    const m = url.searchParams.get("mint");
-    if (m && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(m)) {
-      handleScan(m, /*push*/ false);
+    const token = url.searchParams.get("token") || url.searchParams.get("mint");
+    const chainParam = url.searchParams.get("chain");
+    if (chainParam) setChain(chainParam);
+    if (token) {
+      handleScan(token, chainParam || "solana", false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleScan = async (mint, pushUrl = true) => {
-    if (!mint) return;
+  const handleScan = async (token, scanChain, pushUrl = true) => {
+    const activeChain = scanChain || chain;
+    if (!token) return;
     setScanning(true);
     setError("");
     setReport(null);
     if (pushUrl) {
       try {
         const url = new URL(window.location.href);
-        url.searchParams.set("mint", mint);
+        url.searchParams.set("token", token);
+        url.searchParams.set("chain", activeChain);
         window.history.replaceState({}, "", url.toString());
       } catch {}
     }
     try {
-      const data = await scanMint(mint);
+      const data = await scanToken(token, activeChain);
       setReport(data);
       const jp = data?.jupiter || {};
       const md = data?.metadata || {};
       saveRecent({
-        mint: data.mint,
-        name: jp.name || md.name || "",
-        symbol: jp.symbol || md.symbol || "",
+        mint: data.mint || data.token || token,
+        chain: activeChain,
+        name: jp.name || md.name || data?.token_meta?.name || "",
+        symbol: jp.symbol || md.symbol || data?.token_meta?.symbol || "",
         logo: jp.icon || "",
         score: data?.risk?.score ?? null,
         label: data?.risk?.label ?? "",
       });
       setRecent(loadRecent());
-      toast.success(`Scan complete · ${data?.risk?.label ?? ""} · ${data?.risk?.score ?? 0}/100`);
+      toast.success(
+        `Scan complete · ${data?.risk?.label ?? ""} · ${data?.risk?.score ?? 0}/100`
+      );
     } catch (e) {
       const msg =
         e?.response?.data?.detail ||
         e?.message ||
         "Scan failed. Please try again.";
-      setError(String(msg));
-      toast.error("Scan failed", { description: String(msg) });
+      setError(String(typeof msg === "object" ? JSON.stringify(msg) : msg));
+      toast.error("Scan failed", {
+        description: String(typeof msg === "object" ? JSON.stringify(msg) : msg),
+      });
     } finally {
       setScanning(false);
     }
@@ -188,8 +211,9 @@ export default function App() {
     toast.success("Recent scans cleared");
   };
 
-  const hasReport = !!report?.mint;
+  const hasReport = !!(report?.mint || report?.token);
   const checks = report?.risk?.checks || [];
+  const isSolana = chain === "solana";
 
   return (
     <TooltipProvider delayDuration={200}>
@@ -197,17 +221,15 @@ export default function App() {
         <TopBar
           onOpenRecents={() => setDrawerOpen(true)}
           recentCount={recent.length}
+          chain={chain}
         />
         <main className="container mx-auto px-4 sm:px-6 max-w-[1200px] relative z-10">
-          {/* Hero / scanner */}
-          {!hasReport && !scanning ? <HeroSummary /> : null}
+          {!hasReport && !scanning ? <HeroSummary chain={chain} /> : null}
 
-          {/* Liquidity Bleed Monitor — persistent, independent of any scan. */}
           <section className={`${hasReport || scanning ? "pt-6" : "pt-2"} pb-4`}>
             <LiquidityBleedDashboard />
           </section>
 
-          {/* Positions panel (F2): manual "in position" tagging + exit signals. */}
           <section className="pb-4">
             <PositionsPanel />
           </section>
@@ -218,10 +240,16 @@ export default function App() {
             <Card className="p-4 sm:p-5">
               <MintScanner
                 scanning={scanning}
-                onScan={(m) => handleScan(m)}
+                onScan={(token) => handleScan(token, chain)}
                 onOpenRecents={() => setDrawerOpen(true)}
                 recent={recent}
                 compact={hasReport || scanning}
+                chain={chain}
+                onChainChange={(c) => {
+                  setChain(c);
+                  setReport(null);
+                  setError("");
+                }}
               />
             </Card>
           </section>
@@ -247,6 +275,14 @@ export default function App() {
               <div className="lg:col-span-12">
                 <TokenHeader report={report} />
               </div>
+
+              {/* RWA signals — only for EVM, shown immediately after token header */}
+              {report?.evm_signals ? (
+                <div className="lg:col-span-12 space-y-3">
+                  <RwaSignals evmSignals={report.evm_signals} />
+                </div>
+              ) : null}
+
               <div className="lg:col-span-4">
                 <Card className="p-5">
                   <SafetyScoreGauge
@@ -262,6 +298,7 @@ export default function App() {
                   </div>
                 </Card>
               </div>
+
               <div className="lg:col-span-8">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
                   {checks.map((c) => (
@@ -279,10 +316,15 @@ export default function App() {
               <div className="lg:col-span-12">
                 <LiquidityPanel report={report} />
               </div>
-              <div className="lg:col-span-12">
-                <HoneypotCard honeypot={report.honeypot} />
-              </div>
-              {report.volume_authenticity ? (
+
+              {/* HoneypotCard — only when data present */}
+              {report?.honeypot ? (
+                <div className="lg:col-span-12">
+                  <HoneypotCard honeypot={report.honeypot} />
+                </div>
+              ) : null}
+
+              {report?.volume_authenticity ? (
                 <div className="lg:col-span-12">
                   <VolumeAuthenticityCard
                     volumeAuthenticity={report.volume_authenticity}
@@ -290,20 +332,17 @@ export default function App() {
                 </div>
               ) : null}
 
-              {/* F1/F2/F3/F4 risk modifier cards. Each card returns null
-                  when its payload is undefined, so we render unconditionally
-                  and the cards self-hide on legacy responses. */}
-              {report.risk_modifiers?.bcvs ? (
+              {report?.risk_modifiers?.bcvs ? (
                 <div className="lg:col-span-6">
                   <BcvsCard bcvs={report.risk_modifiers.bcvs} />
                 </div>
               ) : null}
-              {report.risk_modifiers?.ceber ? (
+              {report?.risk_modifiers?.ceber ? (
                 <div className="lg:col-span-6">
                   <CeberCard ceber={report.risk_modifiers.ceber} />
                 </div>
               ) : null}
-              {report.risk_modifiers?.msis ? (
+              {report?.risk_modifiers?.msis ? (
                 <div className="lg:col-span-6">
                   <MsisCard
                     msis={report.risk_modifiers.msis}
@@ -311,24 +350,35 @@ export default function App() {
                   />
                 </div>
               ) : null}
-              {report.risk_modifiers?.cmss ? (
+              {report?.risk_modifiers?.cmss ? (
                 <div className="lg:col-span-6">
                   <CmssCard cmss={report.risk_modifiers.cmss} />
                 </div>
               ) : null}
 
-              <div className="lg:col-span-12">
-                <BundleAnalysisCard mint={report.mint} />
-              </div>
-              <div className="lg:col-span-7">
-                <HoldersTable
-                  holders={report?.holders || []}
-                  topPct={report?.risk?.top_holders_pct}
-                />
-              </div>
-              <div className="lg:col-span-5">
-                <DeployerCard report={report} />
-              </div>
+              {/* BundleAnalysisCard uses its own fetch; show for Solana only */}
+              {isSolana ? (
+                <div className="lg:col-span-12">
+                  <BundleAnalysisCard mint={report.mint} />
+                </div>
+              ) : null}
+
+              {/* HoldersTable — render when holders array is present */}
+              {report?.holders?.length ? (
+                <div className="lg:col-span-7">
+                  <HoldersTable
+                    holders={report.holders}
+                    topPct={report?.risk?.top_holders_pct}
+                  />
+                </div>
+              ) : null}
+
+              {/* DeployerCard — render when deployer data is present */}
+              {(report?.deployer || report?.deployer_history) ? (
+                <div className={report?.holders?.length ? "lg:col-span-5" : "lg:col-span-12"}>
+                  <DeployerCard report={report} />
+                </div>
+              ) : null}
             </motion.div>
           ) : null}
 
@@ -337,12 +387,12 @@ export default function App() {
               <BenefitCard
                 icon={<ShieldCheck size={18} className="text-[hsl(var(--success))]" />}
                 title="On-chain truth"
-                text="Pulls authorities, supply, decimals, holders, and metadata directly from Solana RPC."
+                text="Pulls authorities, supply, decimals, holders, and metadata directly from chain RPC."
               />
               <BenefitCard
                 icon={<ShieldAlert size={18} className="text-[hsl(var(--warning))]" />}
                 title="Liquidity & markets"
-                text="Aggregates Raydium, Orca, Meteora and more via DexScreener for honest liquidity views."
+                text="Aggregates DEX pools via DexScreener for honest liquidity views across chains."
               />
               <BenefitCard
                 icon={<ShieldX size={18} className="text-[hsl(var(--danger))]" />}
@@ -353,14 +403,15 @@ export default function App() {
           ) : null}
         </main>
 
-        <Footer />
+        <Footer chain={chain} />
         <RecentScansDrawer
           open={drawerOpen}
           onOpenChange={setDrawerOpen}
           items={recent}
-          onPick={(m) => {
+          onPick={(token, recentChain) => {
             setDrawerOpen(false);
-            handleScan(m);
+            setChain(recentChain || "solana");
+            handleScan(token, recentChain || "solana");
           }}
           onClear={handleClearRecent}
         />
