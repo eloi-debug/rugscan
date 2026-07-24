@@ -8,11 +8,43 @@ export const api = axios.create({
   headers: { "Content-Type": "application/json" },
 });
 
+// ---------------------------------------------------------------------------
+// Legacy Solana scan (kept for backward compat — used by existing callers)
+// ---------------------------------------------------------------------------
 export async function scanMint(mintAddress) {
   const { data } = await api.post("/scan", { mint_address: mintAddress });
   return data;
 }
 
+// ---------------------------------------------------------------------------
+// Multi-chain canonical scan  GET /scan?chain=<slug>&token=<addr>
+// ---------------------------------------------------------------------------
+export async function scanToken(tokenAddress, chain = "solana") {
+  const { data } = await api.get("/scan", {
+    params: { token: tokenAddress, chain },
+  });
+  return data;
+}
+
+// ---------------------------------------------------------------------------
+// Chain registry  GET /chains
+// ---------------------------------------------------------------------------
+let _chainsCache = null;
+
+export async function fetchChains() {
+  if (_chainsCache) return _chainsCache;
+  const { data } = await api.get("/chains");
+  _chainsCache = data; // { supported: [...], known: [...] }
+  return data;
+}
+
+export function bustChainsCache() {
+  _chainsCache = null;
+}
+
+// ---------------------------------------------------------------------------
+// Bundles
+// ---------------------------------------------------------------------------
 export async function fetchBundles(mintAddress) {
   const { data } = await api.get(`/bundles/${mintAddress}`);
   return data;
@@ -29,7 +61,7 @@ export async function health() {
 
 export async function fetchWatchlist() {
   const { data } = await api.get("/watchlist");
-  return data; // { tokens: [...], count }
+  return data;
 }
 
 export async function addToWatchlist(mintAddress, trackFib = false) {
@@ -37,19 +69,19 @@ export async function addToWatchlist(mintAddress, trackFib = false) {
     mint_address: mintAddress,
     track_fib: trackFib,
   });
-  return data; // { token: {...} }
+  return data;
 }
 
 export async function patchWatchlist(mintAddress, trackFib) {
   const { data } = await api.patch(`/watchlist/${mintAddress}`, {
     track_fib: trackFib,
   });
-  return data; // { token: {...} }
+  return data;
 }
 
 export async function removeFromWatchlist(mintAddress) {
   const { data } = await api.delete(`/watchlist/${mintAddress}`);
-  return data; // { ok: true, mint }
+  return data;
 }
 
 // ---------------------------------------------------------------------------
@@ -61,7 +93,7 @@ export async function snoozeAlerts(mintAddress, hours = 1) {
     mint: mintAddress,
     hours,
   });
-  return data; // { ok: true, snoozed_until }
+  return data;
 }
 
 export async function muteAlerts(mintAddress, muted) {
@@ -69,23 +101,23 @@ export async function muteAlerts(mintAddress, muted) {
     mint: mintAddress,
     muted,
   });
-  return data; // { ok: true, muted }
+  return data;
 }
 
 export async function fetchAlertLog(limit = 50, mint = null) {
   const params = { limit };
   if (mint) params.mint = mint;
   const { data } = await api.get("/alerts/log", { params });
-  return data; // { alerts: [...], count }
+  return data;
 }
 
 // ---------------------------------------------------------------------------
-// F2 \u2014 Positions (manual "in position" tag + exit signals)
+// F2 — Positions (manual "in position" tag + exit signals)
 // ---------------------------------------------------------------------------
 
 export async function fetchPositions() {
   const { data } = await api.get("/positions");
-  return data; // { open: [...], recent_closed: [...] }
+  return data;
 }
 
 export async function openPosition({
@@ -102,18 +134,17 @@ export async function openPosition({
     fees_buffer_pct: feesBufferPct,
     thesis,
   });
-  return data; // { position: {...} }
+  return data;
 }
 
-export async function closePosition(positionId, {
-  exitPrice = null,
-  reason = "manual",
-  armReentryGuard = true,
-} = {}) {
+export async function closePosition(
+  positionId,
+  { exitPrice = null, reason = "manual", armReentryGuard = true } = {}
+) {
   const { data } = await api.post(`/positions/${positionId}/close`, {
     exit_price: exitPrice,
     reason,
     arm_reentry_guard: armReentryGuard,
   });
-  return data; // { position: {...} }
+  return data;
 }
