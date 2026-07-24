@@ -1,5 +1,5 @@
 import React from "react";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import { TooltipProvider } from "../components/ui/tooltip";
 
 // ---------------------------------------------------------------------------
@@ -25,7 +25,10 @@ const { fetchChains, scanToken } = require("../lib/api");
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-const MOCK_CHAINS = { supported: ["solana", "robinhood"], known: ["solana", "robinhood", "eth", "base", "bsc", "tron", "ton", "hyperliquid"] };
+const MOCK_CHAINS = {
+  supported: ["solana", "robinhood"],
+  known: ["solana", "robinhood", "eth", "base", "bsc", "tron", "ton", "hyperliquid"],
+};
 
 function wrap(ui) {
   return render(<TooltipProvider>{ui}</TooltipProvider>);
@@ -41,14 +44,24 @@ describe("ChainSelector", () => {
     fetchChains.mockResolvedValue(MOCK_CHAINS);
   });
 
+  afterEach(() => {
+    jest.clearAllMocks();
+  });
+
   test("renders trigger button", async () => {
-    wrap(<ChainSelector value="solana" onChange={jest.fn()} />);
+    await act(async () => {
+      wrap(<ChainSelector value="solana" onChange={jest.fn()} />);
+    });
     expect(screen.getByTestId("chain-selector-trigger")).toBeInTheDocument();
   });
 
   test("opens menu and shows supported chain options", async () => {
-    wrap(<ChainSelector value="solana" onChange={jest.fn()} />);
-    fireEvent.click(screen.getByTestId("chain-selector-trigger"));
+    await act(async () => {
+      wrap(<ChainSelector value="solana" onChange={jest.fn()} />);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("chain-selector-trigger"));
+    });
     await waitFor(() =>
       expect(screen.getByTestId("chain-option-robinhood")).toBeInTheDocument()
     );
@@ -56,8 +69,12 @@ describe("ChainSelector", () => {
   });
 
   test("shows disabled state for unsupported chains", async () => {
-    wrap(<ChainSelector value="solana" onChange={jest.fn()} />);
-    fireEvent.click(screen.getByTestId("chain-selector-trigger"));
+    await act(async () => {
+      wrap(<ChainSelector value="solana" onChange={jest.fn()} />);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("chain-selector-trigger"));
+    });
     await waitFor(() =>
       expect(screen.getByTestId("chain-option-eth-disabled")).toBeInTheDocument()
     );
@@ -66,12 +83,18 @@ describe("ChainSelector", () => {
 
   test("calls onChange when clicking a supported chain", async () => {
     const onChange = jest.fn();
-    wrap(<ChainSelector value="solana" onChange={onChange} />);
-    fireEvent.click(screen.getByTestId("chain-selector-trigger"));
+    await act(async () => {
+      wrap(<ChainSelector value="solana" onChange={onChange} />);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("chain-selector-trigger"));
+    });
     await waitFor(() =>
       expect(screen.getByTestId("chain-option-robinhood")).toBeInTheDocument()
     );
-    fireEvent.click(screen.getByTestId("chain-option-robinhood"));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("chain-option-robinhood"));
+    });
     expect(onChange).toHaveBeenCalledWith("robinhood");
   });
 });
@@ -80,9 +103,10 @@ describe("ChainSelector", () => {
 // 2. api.js — scanToken sends chain param
 // ---------------------------------------------------------------------------
 describe("scanToken", () => {
-  const { scanToken: st } = require("../lib/api");
+  afterEach(() => jest.clearAllMocks());
 
   test("is exported", () => {
+    const { scanToken: st } = require("../lib/api");
     expect(typeof st).toBe("function");
   });
 
@@ -96,7 +120,6 @@ describe("scanToken", () => {
   test("defaults to solana when chain omitted", async () => {
     scanToken.mockResolvedValue({ mint: "abc", risk: { score: 50, label: "Warning", checks: [] } });
     await scanToken("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
-    // Just verify the mock was called — default param is in implementation
     expect(scanToken).toHaveBeenCalled();
   });
 });
@@ -111,42 +134,26 @@ describe("validateTokenAddress", () => {
   test("accepts valid Solana base58", () => {
     expect(validateTokenAddress("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "solana")).toBeNull();
   });
-
   test("rejects EVM address for Solana chain", () => {
-    expect(
-      validateTokenAddress("0x322F0929c4625eD5bAd873c95208D54E1c003b2d", "solana")
-    ).toBeTruthy();
+    expect(validateTokenAddress("0x322F0929c4625eD5bAd873c95208D54E1c003b2d", "solana")).toBeTruthy();
   });
-
   test("rejects short string for Solana", () => {
     expect(validateTokenAddress("abc", "solana")).toBeTruthy();
   });
 
   // EVM
   test("accepts valid EVM address (lowercase)", () => {
-    expect(
-      validateTokenAddress("0x322f0929c4625ed5bad873c95208d54e1c003b2d", "robinhood")
-    ).toBeNull();
+    expect(validateTokenAddress("0x322f0929c4625ed5bad873c95208d54e1c003b2d", "robinhood")).toBeNull();
   });
-
   test("accepts valid EVM address (checksummed)", () => {
-    expect(
-      validateTokenAddress("0x322F0929c4625eD5bAd873c95208D54E1c003b2d", "robinhood")
-    ).toBeNull();
+    expect(validateTokenAddress("0x322F0929c4625eD5bAd873c95208D54E1c003b2d", "robinhood")).toBeNull();
   });
-
   test("rejects Solana address for EVM chain", () => {
-    expect(
-      validateTokenAddress("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "robinhood")
-    ).toBeTruthy();
+    expect(validateTokenAddress("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "robinhood")).toBeTruthy();
   });
-
   test("rejects missing 0x prefix for EVM", () => {
-    expect(
-      validateTokenAddress("322F0929c4625eD5bAd873c95208D54E1c003b2d", "base")
-    ).toBeTruthy();
+    expect(validateTokenAddress("322F0929c4625eD5bAd873c95208D54E1c003b2d", "base")).toBeTruthy();
   });
-
   test("rejects empty string", () => {
     expect(validateTokenAddress("", "solana")).toBeTruthy();
   });
